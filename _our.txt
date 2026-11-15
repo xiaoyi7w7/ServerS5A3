@@ -1,0 +1,13 @@
+.pos5a3/changelog.d/20261106-online-cera-award.fix.md
+internal/modules/dnf/cerashop/credit.go
+internal/modules/dnf/cerashop/credit_test.go
+internal/modules/dnf/mail/fate_claim_test.go
+internal/services/dnfbridge/channel_login_handoff_test.go
+internal/services/dnfbridge/fiendwar_direct_channel_test.go
+internal/services/dnfbridge/online_account_targets.go
+internal/services/dnfbridge/online_cera_award.go
+internal/services/dnfbridge/online_cera_award_test.go
+internal/services/dnfbridge/options.go
+internal/services/dnfbridge/registration_cera_bonus.go
+internal/services/dnfbridge/registration_cera_bonus_test.go
+internal/services/dnfbridge/service.go
