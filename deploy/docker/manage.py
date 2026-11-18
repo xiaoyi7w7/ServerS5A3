@@ -16,16 +16,83 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "runtime" / "docker"
 IMAGE = "servers5a3-local:dev"
 PROJECT = "servers5a3-local"
+CHANNEL_TABLE = ROOT / "go-server/internal/services/dnfbridge/testdata/channel_info.etc"
+CHANNEL_TABLE_SHA256 = "5630b099ef98e322806c35cec25be7c7aae699ebfbc8f16e60f1a70d12bfe7d7"
+
+# 本服补丁（非上游代码）：允许用 DNF90_CHANNEL_TABLE_SHA256 覆盖「预期频道表摘要」。
+# 本服线上使用裁剪后的 channel_info.slim41.etc（41 条），不符合上游 120 条基线。
+# 不设该变量时，行为与上游完全一致：只接受 120 条基线表。
+CHANNEL_TABLE_SHA256_ENV = "DNF90_CHANNEL_TABLE_SHA256"
+
+
+def expected_channel_sha256():
+    value = os.environ.get(CHANNEL_TABLE_SHA256_ENV, "").strip().lower()
+    if not value:
+        return CHANNEL_TABLE_SHA256
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("%s must be a 64-character lowercase sha256" % CHANNEL_TABLE_SHA256_ENV)
+    return value
+
+
+def selected_channel_table(config, explicit_source, existing):
+    """Select the expected channel table before preparing any files."""
+    expected = expected_channel_sha256()
+    if expected == CHANNEL_TABLE_SHA256 and digest(CHANNEL_TABLE) != expected:
+        raise ValueError("Bundled channel table differs from the common 120-channel baseline")
+    source = Path(explicit_source).resolve(strict=True) if explicit_source else CHANNEL_TABLE
+    if digest(source) != expected:
+        raise ValueError("External channel table must match the expected sha256 %s (set %s or use the common 120-channel baseline)" % (expected, CHANNEL_TABLE_SHA256_ENV))
+    current = config.get("channel_file", "channel_info.etc")
+    if current not in ("channel_info.etc", "channel.override.etc"):
+        raise ValueError("Unrecognized channel_file in instance.json")
+    assets = RUNTIME / "data"
+    active = assets / current
+    if existing and not explicit_source and (not active.is_file() or digest(active) != expected):
+        raise ValueError("Existing runtime channel table differs or is missing; back it up and explicitly select --channel-info after reviewing Docs/CHANNEL_TABLE_DEPLOYMENT.md")
+    override = assets / "channel.override.etc"
+    if override.exists() and digest(override) != expected:
+        raise ValueError("Existing external channel table differs; preserve it before replacing")
+    return source
+
+
+def checked_channel_catalog(catalog, channel_path):
+    """Reject an old extractor ignoring -channel or reporting other ports."""
+    expected = expected_channel_sha256()
+    raw = channel_path.read_bytes()
+    ports = [10000 + int(value) for value in re.findall(rb"(?m)^[ \t]*(\d+)[ \t]+`<chn_channel_info_[^`]+>`", raw)]
+    count = len(ports)
+    actual = catalog.get("ports")
+    if (hashlib.sha256(raw).hexdigest() != expected or
+            catalog.get("sha256") != expected or
+            catalog.get("source") != "external:channel.override.etc" or
+            type(catalog.get("channels")) is not int or catalog["channels"] != count or
+            count == 0 or
+            not isinstance(actual, list) or any(type(p) is not int for p in actual) or
+            len(actual) != count or len(set(actual)) != count or sorted(actual) != sorted(ports)):
+        raise ValueError("Prepared channel catalog differs from the expected channel table (%d entries)" % count)
+    return catalog
 
 BUFF_GROUP_SYNC_KEY = "DNFBRIDGE_BUFF_GROUP_SYNC"
+TAG_BUFF_CLIENTS = frozenset((
+    "40657c19955dc2f594fc2221ef91044170d86406ba6fd193cdb1839877f28cb0",
+    "58e51fba3258a9499e77caedaea16a6d9f38904054e10edd91564e24894547c4",
+))
+WEDDING_FEMALE_CLIENTS = frozenset((
+    "f16d3bf48b6b802378fb066eaab96add8132c6406d7941a6d8d60328e47f6d8b",
+    "58e51fba3258a9499e77caedaea16a6d9f38904054e10edd91564e24894547c4",
+))
 BUFF_GROUP_CLIENTS = {
     "69ea3a8b38d70af340baed28ec03e88162e7d3e434f5f99c9d5b71dafc12f544": "on",  # V212
     "a28601e349a65a1ec0356995b693a326620d81887031c17b76b5b73daaeb5216": "on",  # V213
     "6402835223a23f9e4300c57c175d1b990b78ab0eecc46bd03fd373d0893e73f4": "on",  # V214
+    "28e04d1d1c148c841318d533ed8ccb3e426ba5a5f24328b3c913b81303b12a84": "on",  # V215
+    **{identity: "on" for identity in TAG_BUFF_CLIENTS | WEDDING_FEMALE_CLIENTS},
     "bc613e368e8fd49c50c35163f2ed8a28564fc23342701a5a6c22b839f3bf6b7a": "off",  # legacy v56
 }
 
 RUNTIME_COMPATIBILITY_VALUES = {
+    "DNFBRIDGE_BUFF_GROUP_SYNC": ("off", "on"),
+    "DNFBRIDGE_EXPERIMENTAL_PEAK": ("off", "on"),
     "DNFBRIDGE_MYSQL_INSERT_BATCH": None,
     "DNFBRIDGE_INVENTORY_SAVE_SCOPE": ("collection", "slot"),
     "DNFBRIDGE_EQUIPMENT_SAVE_SCOPE": ("collection", "entry"),
@@ -41,7 +108,6 @@ RUNTIME_COMPATIBILITY_VALUES = {
     "DNFBRIDGE_PARTY_PEER_ENDPOINTS_AFTER_ROSTER": ("repeat",),
     "DNFBRIDGE_PARTY_PEER_ENDPOINT_REBROADCAST": ("on",),
     "DNFBRIDGE_LOGIN_AREA_GATES": ("strict",),
-    "DNFBRIDGE_BUFF_GROUP_SYNC": ("on", "off"),
     "DNFBRIDGE_HOTKEY_SEEDED_LAYOUT": ("off",),
     "DNFBRIDGE_SKILL_SWITCH_CANDIDATE_PAIRS": ("off",),
     "DNFBRIDGE_LOGIN_SKILL_SWITCH_LOADOUT_AFTER_COMMIT": ("before_transition_only",),
@@ -49,6 +115,49 @@ RUNTIME_COMPATIBILITY_VALUES = {
     "DNFBRIDGE_SKILL_SWITCH_DOWNLINK_SHAPE": ("off",),
     "DNFBRIDGE_SKILL_SWITCH_ANSWER_AT_SCENE_READY": ("off",),
 }
+
+
+def party_udp_relay_port_count(config):
+    value = config.get("party_udp_relay_port_count", 64)
+    if type(value) is not int or not 64 <= value <= 1024:
+        raise ValueError("party_udp_relay_port_count must be an integer from 64 to 1024")
+    return value
+
+
+def reviewed_client_sha256(config):
+    directory = config.get("client_dir")
+    executable = Path(directory) / "DNF.exe" if isinstance(directory, str) else None
+    if executable is None or not executable.is_file():
+        raise ValueError("paired client option requires DNF.exe in client_dir")
+    with executable.open("rb") as handle:
+        digest = hashlib.sha256()
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+        return digest.hexdigest()
+
+
+def selected_client_protocol_env(config, buff_group_sync):
+    mode = config.get("tag_buff_group_sync", "off")
+    if type(mode) is not str or mode not in ("off", "auto", "on"):
+        raise ValueError("tag_buff_group_sync must be off, auto or on")
+    policy = config.get("wedding_gender_policy", "opposite_only")
+    if type(policy) is not str or policy not in ("opposite_only", "deny_male_male"):
+        raise ValueError("wedding_gender_policy must be opposite_only or deny_male_male")
+    env = {"DNFBRIDGE_TAG_BUFF_GROUP_SYNC": "off",
+           "DNFBRIDGE_WEDDING_GENDER_POLICY": policy}
+    if mode != "off" or policy == "deny_male_male":
+        if config.get("client_version", "official-24.9") != "official-24.9":
+            raise ValueError("selected client options require official-24.9")
+        identity = reviewed_client_sha256(config)
+        if mode == "on" and identity not in TAG_BUFF_CLIENTS:
+            raise ValueError("tag Buff groups require the exact paired receiver")
+        if mode != "off" and identity in TAG_BUFF_CLIENTS:
+            if buff_group_sync != "on":
+                raise ValueError("tag Buff groups require buff_group_sync on")
+            env["DNFBRIDGE_TAG_BUFF_GROUP_SYNC"] = "on"
+        if policy == "deny_male_male" and identity not in WEDDING_FEMALE_CLIENTS:
+            raise ValueError("wedding gender policy requires the exact paired client")
+    return env
 
 
 def runtime_compatibility_env(config):
@@ -200,6 +309,7 @@ def prepare(args):
     if not existing and config["buff_group_sync"] == "auto":
         config["buff_group_sync"] = buff_group_sync
     management_token(config)
+    channel_source = selected_channel_table(config, getattr(args, "channel_info", None), existing)
     private_ipv4(config["host_ip"])
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind((config["host_ip"], 0))
@@ -219,26 +329,21 @@ def prepare(args):
     if not target.is_file():
         raise ValueError("Run prepare --pvf <client/Script.pvf> first")
     target.chmod(0o644)
-    if args.channel_info:
-        source = Path(args.channel_info).resolve(strict=True)
-        override = assets / "channel.override.etc"
-        if override.exists() and digest(source) != digest(override):
-            raise ValueError("Existing external channel table differs; preserve it before replacing")
-        if not override.exists():
-            shutil.copyfile(source, override)
-        override.chmod(0o644)
-        config["channel_file"] = override.name
-        config["channel_source"] = str(source)
-    # Decode the PVF or explicitly selected external table with the server's library.
+    override = assets / "channel.override.etc"
+    if not override.exists():
+        shutil.copyfile(channel_source, override)
+    override.chmod(0o644)
+    if args.channel_info or config.get("channel_file") != override.name or not config.get("channel_source"):
+        config["channel_source"] = str(channel_source)
+    config["channel_file"] = override.name
+    # Always pass the shared external table, independent of the PVF's directory.
     user = f"{os.getuid()}:{os.getgid()}" if os.name != "nt" else "0:0"
-    channel_file = config.get("channel_file", "channel_info.etc")
-    if channel_file not in ("channel_info.etc", "channel.override.etc"):
-        raise ValueError("Unrecognized channel_file in instance.json")
-    channel_args = ["-channel", "/data/" + channel_file] if channel_file == "channel.override.etc" else []
+    channel_file = override.name
+    channel_args = ["-channel", "/data/" + channel_file]
     report = run("docker", "run", "--rm", "--network", "none", "--user", user,
                  "--mount", f"type=bind,source={assets},target=/data", "--entrypoint", "DNF90Assets",
                  config.get("server_image", IMAGE), "-pvf", "/data/Script.pvf", "-output", "/data/" + channel_file, *channel_args, capture=True)
-    catalog = json.loads(report)
+    catalog = checked_channel_catalog(json.loads(report), override)
     (assets / channel_file).chmod(0o644)
     catalog["pvf_sha256"] = digest(target)
     write(assets / "manifest.json", json.dumps(catalog, indent=2) + "\n")
@@ -320,6 +425,8 @@ def generate(c, catalog):
         raise ValueError("buff_swap_reapply must be 'on' or 'off' when configured")
     compatibility_env = runtime_compatibility_env(c)
     buff_group_sync = buff_group_sync_env(c, compatibility_env)
+    selected_protocol_env = selected_client_protocol_env(c, buff_group_sync)
+    relay_count = party_udp_relay_port_count(c)
     advertised_server = c.get("channel_advertise_server", 0)
     if type(advertised_server) is not int or not 0 <= advertised_server < 250:
         raise ValueError("channel_advertise_server must be an integer from 0 to 249")
@@ -329,6 +436,19 @@ def generate(c, catalog):
     percent = c.get("main_quest_exp_percent")
     if "main_quest_exp_percent" in c and (type(percent) is not int or not 0 <= percent <= 100):
         raise ValueError("main_quest_exp_percent must be an integer from 0 to 100")
+    gold_diagnostic_character = c.get("gold_diagnostic_character")
+    if "gold_diagnostic_character" in c and (
+            type(gold_diagnostic_character) is not int
+            or not 0 <= gold_diagnostic_character <= 2147483647):
+        raise ValueError("gold_diagnostic_character must be an integer from 0 to 2147483647")
+    disjoint_epic_display = c.get("disjoint_epic_display")
+    if "disjoint_epic_display" in c and (
+            type(disjoint_epic_display) is not str
+            or disjoint_epic_display not in ("off", "paired-v1")):
+        raise ValueError("disjoint_epic_display must be off or paired-v1")
+    town_display_only = c.get("town_display_only")
+    if "town_display_only" in c and (type(town_display_only) is not str or town_display_only not in ("off", "on")):
+        raise ValueError("town_display_only must be off or on")
     game_token = management_token(c)
     server = RUNTIME / "server"
     for directory in (server / "logs", server / "configs/dnf", server / "configs/servergroup"):
@@ -394,6 +514,7 @@ create_databases = false
                                                    "dnf.repository.read_database": "dnf_local"}}]}
     write(server / "configs/servergroup/plan.json", json.dumps(plan, indent=2))
     env = {
+        **selected_protocol_env,
         "DNFBRIDGE_GUILD_SOLO_CREATE": str(solo_create).lower(),
         "DNFBRIDGE_GUILD_RANKING_ENABLED": str(guild_ranking).lower(),
         "DNFBRIDGE_GUILD_ESSENCE_ENABLED": str(guild_essence).lower(),
@@ -410,7 +531,7 @@ create_databases = false
         "DNFBRIDGE_GAME_UPPER_HEADER": "server16", "DNFBRIDGE_GAME_UPPER_BODY_CODEC": c["body_codec"],
         "DNFBRIDGE_GAME_UPPER_CLIENT_BODY_CODEC": c["client_body_codec"], "DNFBRIDGE_DPROTO_MODE": "legacy_patch",
         "DNFBRIDGE_PARTY_UDP_RELAY_MODE": "embedded", "DNFBRIDGE_PARTY_UDP_RELAY_PORT_START": "30000",
-        "DNFBRIDGE_PARTY_UDP_RELAY_PORT_COUNT": "64", "DNFBRIDGE_ACCOUNT_API_LISTEN": c["server_ip"] + ":17002",
+        "DNFBRIDGE_PARTY_UDP_RELAY_PORT_COUNT": str(relay_count), "DNFBRIDGE_ACCOUNT_API_LISTEN": c["server_ip"] + ":17002",
         "DNFBRIDGE_ACCOUNT_API_DSN": dsn, "DNFBRIDGE_ACCOUNT_API_ALLOW_REGISTER": "true",
         "DNFBRIDGE_ACCOUNT_API_LOGIN_TOKEN": "true", "DNFBRIDGE_PACKET_LOG": str(c.get("packet_log", False)).lower(),
         "DNFBRIDGE_JOUST_EVENT_ENABLED": str(c["joust_event_enabled"]).lower(),
@@ -434,6 +555,12 @@ create_databases = false
         env[BUFF_GROUP_SYNC_KEY] = buff_group_sync
     if encoding is not None:
         env["DNFBRIDGE_CHANNEL_SCRIPT_ENCODING"] = encoding
+    if gold_diagnostic_character is not None:
+        env["DNFBRIDGE_GOLD_DIAGNOSTIC_CHARACTER"] = str(gold_diagnostic_character)
+    if disjoint_epic_display is not None:
+        env["DNFBRIDGE_DISJOINT_EPIC_DISPLAY"] = disjoint_epic_display
+    if town_display_only is not None:
+        env["DNFBRIDGE_TOWN_DISPLAY_ONLY"] = town_display_only
     write(RUNTIME / "server.env", "".join(f"{k}={v}\n" for k, v in env.items()))
     write(RUNTIME / "database.env", f"MARIADB_DATABASE=dnf_local\nMARIADB_USER=dnf\nMARIADB_PASSWORD={c['database_password']}\nMARIADB_ROOT_PASSWORD={c['root_password']}\n")
     logging = {"driver": "json-file", "options": {"max-size": "20m", "max-file": "3"}}
@@ -451,7 +578,7 @@ create_databases = false
                        "networks": {"private": {"ipv4_address": c["server_ip"]}},
                        "ports": [f"127.0.0.1:{p}:{p}/tcp" for p in (7001, 17002, 18111)] +
                                 [f"{c['host_ip']}:{p}:{p}/tcp" for p in catalog["ports"]] +
-                                [f"{c['host_ip']}:30000-30063:30000-30063/udp"],
+                                [f"{c['host_ip']}:30000-{29999 + relay_count}:30000-{29999 + relay_count}/udp"],
                        "healthcheck": {"test": ["CMD", "wget", "-Y", "off", "-q", "-O", "/dev/null", f"http://{c['server_ip']}:17002/api/status"],
                                        "start_period": "180s", "interval": "10s", "timeout": "5s", "retries": 12}},
         },
@@ -476,7 +603,7 @@ def main():
     parser.add_argument("--client-dir")
     parser.add_argument("--buff-group-sync", choices=("auto", "on", "off"),
                         help="Fresh installs select V212+ automatically; use off only for a legacy client")
-    parser.add_argument("--channel-info", help="Explicit external channel table; preserves the PVF-extracted table")
+    parser.add_argument("--channel-info", help="Explicit path to the common 120-channel baseline; fresh installs use the bundled table")
     parser.add_argument("--runtime-dir", type=Path, default=RUNTIME)
     parser.add_argument("--project", default=PROJECT)
     parser.add_argument("--image", default=IMAGE)

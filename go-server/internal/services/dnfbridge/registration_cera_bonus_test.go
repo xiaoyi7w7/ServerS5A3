@@ -63,10 +63,22 @@ func registrationCeraAlwaysEligible(context.Context, string, time.Time, time.Tim
 	return true, nil
 }
 
+// registrationCeraTodayWindow 返回「今天（北京时间）」的单日窗口。
+// 早期用例写死 2026-11-06..07，过期后 grantRegistrationCeraOnce 会在
+// `!now.Before(end)` 处直接 break，导致断言恒为 0，测试失去意义。
+func registrationCeraTodayWindow() (time.Time, time.Time) {
+	today := time.Now().In(registrationCeraLocation).Format("2006-01-02")
+	start, end, err := registrationCeraWindow(today, today)
+	if err != nil {
+		panic(err)
+	}
+	return start, end
+}
+
 func TestRegistrationCeraGrantsOnceAndKeepsReceipt(t *testing.T) {
 	ctx := context.Background()
 	service, group := registrationCeraFixture(t, 19)
-	start, end, _ := registrationCeraWindow("2026-11-06", "2026-11-07")
+	start, end := registrationCeraTodayWindow()
 
 	if got := service.grantRegistrationCeraOnce(ctx, 20000, start, end, registrationCeraAlwaysEligible); got != 1 {
 		t.Fatalf("首次发放账号数 = %d, want 1", got)
@@ -93,7 +105,7 @@ func TestRegistrationCeraGrantsOnceAndKeepsReceipt(t *testing.T) {
 func TestRegistrationCeraSkipsIneligibleAccounts(t *testing.T) {
 	ctx := context.Background()
 	service, group := registrationCeraFixture(t, 19)
-	start, end, _ := registrationCeraWindow("2026-11-06", "2026-11-07")
+	start, end := registrationCeraTodayWindow()
 	never := func(context.Context, string, time.Time, time.Time) (bool, error) { return false, nil }
 
 	if got := service.grantRegistrationCeraOnce(ctx, 20000, start, end, never); got != 0 {
@@ -108,7 +120,7 @@ func TestRegistrationCeraSkipsIneligibleAccounts(t *testing.T) {
 func TestRegistrationCeraDedupesMultipleCharacters(t *testing.T) {
 	ctx := context.Background()
 	service, group := registrationCeraFixture(t, 19, 20)
-	start, end, _ := registrationCeraWindow("2026-11-06", "2026-11-07")
+	start, end := registrationCeraTodayWindow()
 
 	if got := service.grantRegistrationCeraOnce(ctx, 20000, start, end, registrationCeraAlwaysEligible); got != 1 {
 		t.Fatalf("同账号两角色应只发一份, got %d", got)
