@@ -18,9 +18,8 @@ import (
 // and 22-byte rows. CMD296 buys by item ID and quantity; CMD297 opens/closes.
 // The switch must only be enabled with the native shelf-vector repair.
 type currentSecretShopCatalogState struct {
-	once    sync.Once
+	mu      sync.Mutex
 	catalog *secretshop.Catalog
-	err     error
 }
 type currentSecretShopEncounter struct {
 	NPCID    uint32
@@ -39,6 +38,7 @@ type currentSecretShop struct {
 	Rows       []currentSecretShopRow
 	Scene      worldmap.DungeonRoomScene
 	Sent, Open bool
+	NPCSent    bool // 279 may succeed even when the following shelf packet fails.
 }
 
 var errCurrentSecretShop = errors.New("current secret shop is unavailable")
@@ -48,18 +48,31 @@ func (s *Service) blackDiamondSecretShopEnabled() bool {
 }
 
 func (s *Service) currentSecretShopCatalog() (*secretshop.Catalog, error) {
-	s.secretShops.once.Do(func() {
-		items, err := s.dungeonMonsterCatalog()
-		if err != nil {
-			s.secretShops.err = err
-			return
-		}
-		s.secretShops.catalog, s.secretShops.err = secretshop.Load(items.source)
-	})
-	return s.secretShops.catalog, s.secretShops.err
+	s.secretShops.mu.Lock()
+	defer s.secretShops.mu.Unlock()
+	if s.secretShops.catalog != nil {
+		return s.secretShops.catalog, nil
+	}
+	items, err := s.dungeonMonsterCatalog()
+	if err != nil {
+		return nil, err
+	}
+	catalog, err := secretshop.Load(items.source)
+	if err != nil {
+		return nil, err
+	}
+	s.secretShops.catalog = catalog
+	return catalog, nil
 }
 
 func currentSecretShopEligible(runtime *runtimeDungeonState) bool {
+	if runtime != nil {
+		for _, flag := range []string{"hidden secret shop", "dimension dungeon", "legend dungeon", "warriors dungeon"} {
+			if runtime.Dungeon.Metadata.Flags[flag] {
+				return false
+			}
+		}
+	}
 	return runtime != nil && runtime.Session != nil && !runtime.townReturnPending && runtime.raidEntry == nil && runtime.guildDungeonClear == nil && runtime.guildPractice == nil && runtime.Tournament == nil && runtime.riftLoot == nil && runtime.epicEntry == nil && !isPVFTutorialDungeon(runtime) && !strings.Contains(strings.ToLower(runtime.Dungeon.Metadata.DungeonType), "tower") && runtime.Dungeon.ID > 0 && runtime.Dungeon.ID <= math.MaxUint32 && runtime.Session.Snapshot().Run.Status == worldmap.DungeonRunCompleted
 }
 
@@ -76,10 +89,11 @@ func (s *Service) secretShopRoll(limit uint32) (uint32, error) {
 
 // Caller owns only this actor's dungeon lock. Repository reads precede the
 // party-instance lock; peer work is posted to its bounded actor queue.
-func (s *Service) offerCurrentSecretShopLocked(session *gameSession, runtime *runtimeDungeonState, scene worldmap.DungeonRoomScene) error {
+func (s *Service) offerCurrentSecretShopLocked(session *gameSession, runtime *runtimeDungeonState, scene worldmap.DungeonRoomScene) (offerErr error) {
 	if !s.blackDiamondSecretShopEnabled() || session == nil || session.dungeon.runtime != runtime || !currentSecretShopEligible(runtime) || !dungeonRuntimeOwnsCharacter(runtime, session.selectedCharacterID) {
 		return nil
 	}
+	defer func() { runtime.secretShopRetryPending = offerErr != nil }()
 	if runtime.secretShopChecked {
 		return s.sendCurrentSecretShopLocked(session, runtime)
 	}
@@ -110,11 +124,13 @@ func (s *Service) offerCurrentSecretShopLocked(session *gameSession, runtime *ru
 			count++
 		}
 	}
-	var encounter *currentSecretShopEncounter
+	encounter := runtime.secretShopEncounter
 	var recipients []*gameSession
 	if instance != nil {
 		instance.mu.Lock()
-		encounter = instance.secretShopEncounter
+		if encounter == nil {
+			encounter = instance.secretShopEncounter
+		}
 	}
 	if encounter == nil {
 		level := int(runtime.Dungeon.Metadata.BasisLevel.Value)
@@ -148,16 +164,15 @@ func (s *Service) offerCurrentSecretShopLocked(session *gameSession, runtime *ru
 	if instance != nil {
 		instance.mu.Unlock()
 	}
-	runtime.secretShopChecked = true
+	runtime.secretShopEncounter = encounter
 	black, present := encounter.Members[session.selectedCharacterID]
 	if present && encounter.NPCID != secretshop.DefaultNPCID {
-		shop, buildErr := s.frozenCurrentSecretShop(catalog, encounter, runtime, scene, black, session.selectedCharacterID)
-		if buildErr != nil {
-			return buildErr
-		}
-		runtime.secretShop = shop
+		runtime.secretShop, err = s.frozenCurrentSecretShop(catalog, encounter, runtime, scene, black, session.selectedCharacterID)
 	}
-	selfErr := s.sendCurrentSecretShopLocked(session, runtime)
+	if err == nil {
+		runtime.secretShopChecked = true
+		err = s.sendCurrentSecretShopLocked(session, runtime)
+	}
 	for _, peer := range recipients {
 		identity, bound := s.boundGameSessionCharacterSnapshot(peer)
 		if !bound {
@@ -180,7 +195,20 @@ func (s *Service) offerCurrentSecretShopLocked(session *gameSession, runtime *ru
 			s.logGameEvent(peer, "secret-shop-peer-deferred", "error", postErr)
 		}
 	}
-	return selfErr
+	return err
+}
+
+// A settlement request is a natural retry point for a frozen encounter that
+// could not build or send during the clear packet. It never rolls a new NPC.
+func (s *Service) retryPendingCurrentSecretShopLocked(session *gameSession, runtime *runtimeDungeonState, scene worldmap.DungeonRoomScene) {
+	if !runtime.secretShopRetryPending {
+		return
+	}
+	if err := s.offerCurrentSecretShopLocked(session, runtime, scene); err != nil {
+		s.logGameEvent(session, "secret-shop-settlement-retry-deferred", "dungeon_id", runtime.Dungeon.ID, "error", err)
+		return
+	}
+	runtime.secretShopRetryPending = false
 }
 
 // A party encounter can survive one member's transport/runtime replacement.
@@ -295,7 +323,20 @@ func buildCurrentSecretShopItems(shop *currentSecretShop) []byte {
 
 func (s *Service) sendCurrentSecretShopLocked(session *gameSession, runtime *runtimeDungeonState) error {
 	shop := runtime.secretShop
-	if shop == nil || shop.Sent {
+	if shop == nil {
+		// A frozen Delilah result must also replace the previous run's NPC.
+		if !runtime.secretShopChecked || runtime.secretShopEncounter == nil || runtime.secretShopEncounter.NPCID != secretshop.DefaultNPCID || runtime.secretShopDefaultSent {
+			return nil
+		}
+		body := make([]byte, 4)
+		binary.LittleEndian.PutUint32(body, secretshop.DefaultNPCID)
+		if err := s.sendGameUpperRawClass(session, 279, body, 0); err != nil {
+			return err
+		}
+		runtime.secretShopDefaultSent = true
+		return nil
+	}
+	if shop.Sent {
 		return nil
 	}
 	if err := s.restoreCurrentSecretShopStock(session, shop); err != nil {
@@ -306,6 +347,7 @@ func (s *Service) sendCurrentSecretShopLocked(session *gameSession, runtime *run
 	if err := s.sendGameUpperRawClass(session, 279, body, 0); err != nil {
 		return err
 	}
+	shop.NPCSent = true
 	if err := s.sendGameUpperRawClass(session, 280, buildCurrentSecretShopItems(shop), 0); err != nil {
 		return err
 	}
@@ -315,7 +357,7 @@ func (s *Service) sendCurrentSecretShopLocked(session *gameSession, runtime *run
 }
 
 func (s *Service) clearCurrentSecretShopLocked(session *gameSession, runtime *runtimeDungeonState) error {
-	if runtime == nil || runtime.secretShop == nil || !runtime.secretShop.Sent {
+	if runtime == nil || runtime.secretShop == nil || (!runtime.secretShop.Sent && !runtime.secretShop.NPCSent) {
 		return nil
 	}
 	body := make([]byte, 4)
@@ -324,6 +366,7 @@ func (s *Service) clearCurrentSecretShopLocked(session *gameSession, runtime *ru
 		return err
 	}
 	runtime.secretShop.Sent = false
+	runtime.secretShop.NPCSent = false
 	runtime.secretShop.Open = false
 	return nil
 }
@@ -337,6 +380,13 @@ func secretShopGameplayModule() gameplayModuleDefinition {
 			}
 			return s.handleCurrentSecretShop(session, r)
 		}
+	}
+	// The native shop can send these commands in a legacy frame. Its four
+	// transport trailer bytes are outside the one- and eight-byte payloads.
+	m.LegacyHandlers = m.UpperHandlers
+	m.LegacyNormalizers = map[uint16]gameplayLegacyNormalizer{
+		296: func(body []byte) []byte { return stripLegacyTransportTrailer(body, 8) },
+		297: func(body []byte) []byte { return stripLegacyTransportTrailer(body, 1) },
 	}
 	return m
 }

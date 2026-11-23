@@ -100,6 +100,10 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 				if !ran && task.discard != nil {
 					task.discard()
 				}
+				if task.source != "game-session-shutdown" {
+					session.guild.eventLoopCompletedSeq.Add(1)
+					s.resumePendingGuildMembershipRefresh(session)
+				}
 			}()
 			if session.loginRevoked.Load() && task.source != "game-session-shutdown" {
 				if task.async {
@@ -131,6 +135,7 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 			}
 			err := task.run()
 			if task.source != "game-session-shutdown" {
+				s.flushCurrentFiendWarClearLife(session)
 				s.drainPartyDeathVisuals(session)
 				s.captureLauncherContext(session, false)
 			}
@@ -156,6 +161,8 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 }
 
 func (s *Service) beginGameSessionClose(session *gameSession) {
+	resetPartyRoomMove(session, true)
+	resetCurrentRaidTableReturn(session, true)
 	resetCurrentRaidRefresh(session, true)
 	resetCurrentGuildPresenceRefresh(session, true)
 	session.stopGameTransport()
@@ -166,6 +173,8 @@ func (s *Service) beginGameSessionClose(session *gameSession) {
 }
 
 func (s *Service) stopGameSessionEvents(ctx context.Context, session *gameSession) error {
+	resetPartyRoomMove(session, true)
+	resetCurrentRaidTableReturn(session, true)
 	resetCurrentRaidRefresh(session, true)
 	resetCurrentGuildPresenceRefresh(session, true)
 	if session == nil || session.events == nil || session.events.loop == nil {
@@ -357,6 +366,8 @@ func advanceGameSessionCharacterGeneration(session *gameSession) uint64 {
 		return 0
 	}
 	resetCurrentGuildPresenceRefresh(session, false)
+	resetPartyRoomMove(session, false)
+	resetCurrentRaidTableReturn(session, false)
 	resetCurrentRaidRefresh(session, false)
 	session.characterGeneration++
 	if session.characterGeneration == 0 {

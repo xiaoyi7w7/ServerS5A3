@@ -87,6 +87,7 @@ func (s *Service) handleDungeonDieCharacter(session *gameSession, body []byte) e
 	var partyDeathRuntime *runtimeDungeonState
 	var raidLifeProjections []runtimeRaidState
 	defer func() {
+		s.flushCurrentFiendWarClearLife(session)
 		for _, state := range raidLifeProjections {
 			s.queueCurrentRaidDungeonProgress(state)
 		}
@@ -118,6 +119,11 @@ func (s *Service) handleDungeonDieCharacter(session *gameSession, body []byte) e
 	session.dungeon.mu.Lock()
 	runtime := session.dungeon.runtime
 	characterID, readyReason := currentDungeonDeathRuntimeOwner(runtime, session)
+	if (readyReason == "" || readyReason == "dungeon_run_not_active") && s.currentFiendWarCompletedLifeOwner(session, runtime) {
+		err := s.sendCurrentFiendWarClearLifeLocked(session, runtime)
+		session.dungeon.mu.Unlock()
+		return err
+	}
 	if readyReason == "dungeon_run_not_active" && currentDungeonCompletedLifeOwner(runtime, session) {
 		// Combat completion does not prove the client actor survived every
 		// outstanding attack. Accept its death in this retained ordinary
@@ -695,7 +701,10 @@ func (s *Service) handleDungeonUseCoin(session *gameSession, body []byte) error 
 
 	if consume.HasItemUpdate {
 		updateBody := buildCurrentItemUpdateBody(dnfrepo.MainInventoryListType, []currentItemListEntry{consume.ItemUpdate})
-		if err := s.sendGameUpperRawClass(session, uint16(dnfenum.CmdPacketWalkoutPartyMember), updateBody, 0); err != nil {
+		// This row only decrements or removes the already committed coin stack.
+		// It cannot grant a premium contract. Preserve the ordinary codec and
+		// expiry projection without loading acquisition catalogs on a revive.
+		if err := s.sendGameUpperRawClassCodec(session, uint16(dnfenum.CmdPacketWalkoutPartyMember), updateBody, 0, true); err != nil {
 			s.logGameEvent(session, "game-dungeon-use-coin-inventory-update-failed",
 				"char_id", characterID,
 				"slot_key", consume.SlotKey,

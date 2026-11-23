@@ -180,6 +180,7 @@ type options struct {
 	registrationCeraAmount int
 	registrationCeraFrom   string
 	registrationCeraTo     string
+	mileageShopEnabled     bool
 	packetLogPath          string
 	accountID              string
 	accountPrefix          string
@@ -780,6 +781,16 @@ type options struct {
 	// 失败码 21 → 客户端「所持金币不足」）。
 	// 现场、逐字段读法与 DB 证据见 expert_job_gold_source.go 文件头。
 	expertJobGoldSource expertJobGoldSourceMode
+
+	verboseDiagnosticsDisabled bool
+	verboseDiagnosticsEnvRaw   string
+	verboseDiagnosticsEnvBad   bool
+
+	partyUDPSocketBufferBytes       int
+	partyUDPSocketBufferEnvRaw      string
+	partyUDPSocketBufferEnvBad      bool
+	guildPresenceCoalesceWindow     time.Duration
+	guildPresencePersistMinInterval time.Duration
 }
 
 func optionsFromConfig(cfg config.ServiceConfig) options {
@@ -831,6 +842,7 @@ func optionsFromConfig(cfg config.ServiceConfig) options {
 		registrationCeraAmount: envInt("DNFBRIDGE_REGISTRATION_CERA_AMOUNT", 0),
 		registrationCeraFrom:   envString("DNFBRIDGE_REGISTRATION_CERA_FROM", ""),
 		registrationCeraTo:     envString("DNFBRIDGE_REGISTRATION_CERA_TO", ""),
+		mileageShopEnabled:     envBool("DNFBRIDGE_MILEAGE_SHOP_ENABLED", false),
 		packetLogPath:          envString("DNFBRIDGE_PACKET_LOG_PATH", "logs/packet_log.txt"),
 		accountID:              envString("DNFBRIDGE_ACCOUNT_ID", ""),
 		accountPrefix:          envString("DNFBRIDGE_ACCOUNT_PREFIX", defaultAccountPrefix),
@@ -1061,6 +1073,12 @@ func optionsFromConfig(cfg config.ServiceConfig) options {
 	// 绝不因此启动失败；状态词只用于日志，不回显内容。见 party_udp_relay_remote.go。
 	opts.partyUDPRelayRemoteSecret, opts.partyUDPRelayRemoteSecretState = readPartyUDPRelayRemoteSecret(
 		envString(partyUDPRelayRemoteSecretEnv, ""))
+	opts.verboseDiagnosticsDisabled, opts.verboseDiagnosticsEnvRaw, opts.verboseDiagnosticsEnvBad =
+		readVerboseDiagnosticsDisabled()
+	opts.partyUDPSocketBufferBytes, opts.partyUDPSocketBufferEnvRaw, opts.partyUDPSocketBufferEnvBad =
+		readPartyUDPSocketBufferBytes()
+	opts.guildPresenceCoalesceWindow = readGuildPresenceCoalesceWindow()
+	opts.guildPresencePersistMinInterval = readGuildPresencePersistMinInterval()
 	opts.partyPeerSelfEndpoint = readPartyPeerSelfEndpointMode(
 		envString(partyPeerSelfEndpointEnv, ""))
 	// CS op2 端口字节序（2026-09-25 本轮厂商实测配对）：**默认 be**（端口大端、同一结构里
