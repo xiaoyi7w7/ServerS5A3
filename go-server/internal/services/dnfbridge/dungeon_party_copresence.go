@@ -91,7 +91,6 @@ func (s *Service) recordDungeonPartyRunKey(session *gameSession, runtime *runtim
 	if !ok {
 		session.dungeonPartyRun = dungeonPartyRunKey{}
 		session.dungeonPartyRunValid = false
-		session.dungeonPeerRecovery = nil
 		session.dungeonPartyRunMu.Unlock()
 		return
 	}
@@ -111,7 +110,6 @@ func (s *Service) recordDungeonPartyRunKey(session *gameSession, runtime *runtim
 		} else {
 			session.dungeonPeerProjected = nil
 			session.dungeonOwnerOverrideLogged = nil
-			session.dungeonPeerRecovery = nil
 		}
 	} else if generationReset {
 		dropped = dropDungeonPeerProjectionGenerationLocked(session)
@@ -519,6 +517,7 @@ func (s *Service) sendDungeonPartyPeerActorStateObserved(receiver, actor *gameSe
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
 	defer cancel()
+	ctx = s.withPartyLoadingSnapshot(ctx, receiver)
 	// 队友档技能页标记（DNFBRIDGE_PEER_SKILL_PAGE 默认档 = peer）：
 	// 这条 ctx 产出的 mode1 USERINFO 是**发给队友**（receiver）的 actor body，
 	// 所以它的技能页槽位要写被投影 actor 的真实技能等级 —— 否则收包方客户端把
@@ -600,22 +599,28 @@ func (s *Service) sendDungeonPartyPeerActorStateObserved(receiver, actor *gameSe
 		ctx, receiver, actor, character, hasCharacter, charID, charName, mode0Body,
 	)
 	s.logCurrentPeerActorAppearanceEvent(receiver, actor, source, mode0Body, mode1Body, subtype0Body)
-	delivered := false
-	if err := s.withGameWire(receiver, func() error {
+	projectionCurrent := func() (bool, error) {
 		if !s.boundGameSessionCharacterCurrent(receiverIdentity) || !s.boundGameSessionCharacterCurrent(actorIdentity) || !membershipCurrent() {
-			return nil
+			return false, nil
 		}
 		currentReceiverRun, currentReceiverHasRun := s.currentDungeonPartyRunKey(receiver)
 		currentActorRun, currentActorHasRun := s.currentDungeonPartyRunKey(actor)
 		if expectedRun != nil && (!currentReceiverHasRun || !currentActorHasRun || currentReceiverRun != *expectedRun || currentActorRun != *expectedRun) {
-			return nil
+			return false, nil
 		}
 		if initialRoomCurrent != nil {
 			if !initialRoomCurrent() {
-				return fmt.Errorf("initial peer actor shared room changed")
+				return false, fmt.Errorf("initial peer actor shared room changed")
 			}
 		} else if receiverHasRun != currentReceiverHasRun || actorHasRun != currentActorHasRun || receiverRun != currentReceiverRun || actorRun != currentActorRun {
-			return nil
+			return false, nil
+		}
+		return true, nil
+	}
+	delivered := false
+	if err := s.withGameWire(receiver, func() error {
+		if current, err := projectionCurrent(); err != nil || !current {
+			return err
 		}
 		// Keep creation and binding adjacent on the receiver's stream. A leave
 		// removal must not split them and then be undone by the old binding.
@@ -641,7 +646,11 @@ func (s *Service) sendDungeonPartyPeerActorStateObserved(receiver, actor *gameSe
 	// Live mode1 loads can clear the peer display after mode0 while keeping
 	// clone links. Reapply the proved appearance after equipment/identity.
 	if len(subtype0Body) != 0 && currentSceneObjectAppearanceBodyHasCloneLink(mode0Body) {
-		if err := s.sendGameUpperRawClass(receiver, uint16(dnfenum.CmdPacketSetUDPIPPort), mode0Body, 0); err != nil {
+		replayBody := append([]byte(nil), mode0Body...)
+		if len(replayBody) > 4 {
+			preserveActiveDungeonSceneObjectUserState(actor, charID, replayBody[4], replayBody)
+		}
+		if err := s.sendGameUpperRawClass(receiver, uint16(dnfenum.CmdPacketSetUDPIPPort), replayBody, 0); err != nil {
 			return false, err
 		}
 		s.logGameEvent(receiver, "game-party-clone-appearance-after-equipment", "peer_char_id", charID, "source", source)
@@ -660,6 +669,21 @@ func (s *Service) sendDungeonPartyPeerActorStateObserved(receiver, actor *gameSe
 	}
 	if !frameSent {
 		return false, nil
+	}
+	// A late leave must not be undone by replaying an old mode0 frame.
+	if appearance := s.weaponSkinAppearanceAfterEquipment(character, mode0Body); appearance != 0 {
+		replayBody := append([]byte(nil), mode0Body...)
+		if len(replayBody) > 4 {
+			preserveActiveDungeonSceneObjectUserState(actor, charID, replayBody[4], replayBody)
+		}
+		if err := s.withGameWire(receiver, func() error {
+			if current, err := projectionCurrent(); err != nil || !current {
+				return err
+			}
+			return s.writeWeaponSkinAppearanceAfterEquipment(receiver, charID, replayBody, source, appearance)
+		}); err != nil {
+			return false, fmt.Errorf("补发副本队友武器外观: %w", err)
+		}
 	}
 	s.logGameEvent(receiver, "game-dungeon-party-peer-actor-delivered",
 		"source", source, "receiver_char_id", receiver.selectedCharacterID,

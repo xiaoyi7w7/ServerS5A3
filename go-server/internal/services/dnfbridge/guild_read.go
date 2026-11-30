@@ -81,6 +81,22 @@ type guildPresenceReadCache struct {
 	onlineSampled   int64
 	rosterChunksKey guildPresenceRosterBodyKey
 	rosterChunks    []currentGuildPacketChunk
+	rosterBuildDone chan struct{}
+	// rosterChunksBuilder is a test seam; production leaves it nil and uses
+	// buildCurrentGuildMemberListChunks directly.
+	rosterChunksBuilder func(*guild.Guild, uint16, bool, bool, map[string]byte, time.Time, byte) []currentGuildPacketChunk
+
+	// metaMu caches immutable unhydrated guild metadata and online counts for
+	// non-window town recipients (hydrateMembers=false). It is NEVER held across
+	// WithinGuildRead or repository IO so non-hydrated reads do not serialize.
+	metaMu            sync.Mutex
+	metaVersion       guild.GuildReadVersion
+	metaGuild         *guild.Guild
+	metaOnlineVersion guild.GuildReadVersion
+	metaOnlineGuildID uint32
+	metaOnlineCount   int
+	metaOnlineSampled int64
+	metaOnlineValid   bool
 }
 
 func (c *guildPresenceReadCache) sharedOnlineChannels(s *Service, g *guild.Guild) (map[string]byte, time.Time) {
@@ -118,42 +134,94 @@ func (c *guildPresenceReadCache) sharedOnlineChannels(s *Service, g *guild.Guild
 	return online, now
 }
 
+func (c *guildPresenceReadCache) sharedOnlineCount(s *Service, g *guild.Guild) (int, time.Time) {
+	if c == nil || g == nil {
+		return len(s.currentGuildOnlineChannels(g, nil)), s.gameplayNow()
+	}
+	c.metaMu.Lock()
+	if c.metaGuild == g {
+		version := c.metaVersion
+		if c.metaOnlineValid && c.metaOnlineGuildID == g.ID && c.metaOnlineVersion == version {
+			count := c.metaOnlineCount
+			sampled := time.Unix(0, c.metaOnlineSampled).UTC()
+			c.metaMu.Unlock()
+			return count, sampled
+		}
+		c.metaMu.Unlock()
+		now := s.gameplayNow()
+		count := len(s.currentGuildOnlineChannels(g, nil))
+		c.metaMu.Lock()
+		if c.metaGuild == g && c.metaVersion == version {
+			if !c.metaOnlineValid || c.metaOnlineGuildID != g.ID || c.metaOnlineVersion != version {
+				c.metaOnlineVersion = version
+				c.metaOnlineGuildID = g.ID
+				c.metaOnlineCount = count
+				c.metaOnlineSampled = now.UnixNano()
+				c.metaOnlineValid = true
+			} else {
+				count = c.metaOnlineCount
+				now = time.Unix(0, c.metaOnlineSampled).UTC()
+			}
+		}
+		c.metaMu.Unlock()
+		return count, now
+	}
+	c.metaMu.Unlock()
+	online, sampled := c.sharedOnlineChannels(s, g)
+	return len(online), sampled
+}
+
 func (c *guildPresenceReadCache) sharedRosterChunks(s *Service, g *guild.Guild, opcode uint16, full, cursor bool, online map[string]byte, sampledAt time.Time, region byte) []currentGuildPacketChunk {
 	if c == nil || g == nil {
 		return buildCurrentGuildMemberListChunks(g, opcode, full, cursor, online, sampledAt, region)
 	}
-	c.mu.Lock()
-	matched := c.g == g
-	key := guildPresenceRosterBodyKey{
-		version:   c.version,
-		guildID:   g.ID,
-		opcode:    opcode,
-		full:      full,
-		cursor:    cursor,
-		region:    region,
-		sampledAt: sampledAt.UnixNano(),
-	}
-	if matched && c.rosterChunks != nil && c.rosterChunksKey == key {
-		chunks := c.rosterChunks
+	for {
+		c.mu.Lock()
+		if c.g != g {
+			c.mu.Unlock()
+			return buildCurrentGuildMemberListChunks(g, opcode, full, cursor, online, sampledAt, region)
+		}
+		key := guildPresenceRosterBodyKey{
+			version:   c.version,
+			guildID:   g.ID,
+			opcode:    opcode,
+			full:      full,
+			cursor:    cursor,
+			region:    region,
+			sampledAt: sampledAt.UnixNano(),
+		}
+		if c.rosterChunks != nil && c.rosterChunksKey == key {
+			chunks := c.rosterChunks
+			c.mu.Unlock()
+			return chunks
+		}
+		if c.rosterBuildDone != nil {
+			// One broadcast must build the same immutable body once. Wait for
+			// the in-flight build, then re-check the key because the registry
+			// version may have advanced while it ran.
+			done := c.rosterBuildDone
+			c.mu.Unlock()
+			<-done
+			continue
+		}
+		done := make(chan struct{})
+		c.rosterBuildDone = done
+		builder := c.rosterChunksBuilder
+		c.mu.Unlock()
+		if builder == nil {
+			builder = buildCurrentGuildMemberListChunks
+		}
+		chunks := builder(g, opcode, full, cursor, online, sampledAt, region)
+		c.mu.Lock()
+		if c.g == g && c.version == key.version {
+			c.rosterChunksKey = key
+			c.rosterChunks = chunks
+		}
+		c.rosterBuildDone = nil
+		close(done)
 		c.mu.Unlock()
 		return chunks
 	}
-	c.mu.Unlock()
-	chunks := buildCurrentGuildMemberListChunks(g, opcode, full, cursor, online, sampledAt, region)
-	if !matched {
-		return chunks
-	}
-	c.mu.Lock()
-	if c.g == g && c.version == key.version {
-		if c.rosterChunks == nil || c.rosterChunksKey != key {
-			c.rosterChunksKey = key
-			c.rosterChunks = chunks
-		} else {
-			chunks = c.rosterChunks
-		}
-	}
-	c.mu.Unlock()
-	return chunks
 }
 
 func (s *Service) readCurrentGuildDisplay(ctx context.Context, source boundGameSessionCharacter, contribution, hydrateMembers bool) (*guild.Guild, error) {
@@ -206,10 +274,27 @@ func (s *Service) readCurrentGuildDisplayShared(ctx context.Context, source boun
 				}
 			}
 		}
-		g, err := membership.RosterProjection(owner)
-		s.performanceEnd(perfGuildRegistryRead, registryStart, err)
-		if err != nil {
-			return err
+		var g *guild.Guild
+		metaHit := false
+		if !hydrateMembers && !contribution && shared != nil && membership != nil {
+			ver := membership.Version()
+			shared.metaMu.Lock()
+			if shared.metaGuild != nil && shared.metaVersion == ver {
+				if m, member := shared.metaGuild.Members[owner.CharacterID]; member && m.AccountID == owner.AccountID {
+					g = shared.metaGuild
+					metaHit = true
+				}
+			}
+			shared.metaMu.Unlock()
+		}
+		if !metaHit {
+			g, err = membership.RosterProjection(owner)
+			s.performanceEnd(perfGuildRegistryRead, registryStart, err)
+			if err != nil {
+				return err
+			}
+		} else {
+			s.performanceEnd(perfGuildRegistryRead, registryStart, nil)
 		}
 		ids := []string{owner.CharacterID}
 		if g != nil && hydrateMembers {
@@ -239,24 +324,46 @@ func (s *Service) readCurrentGuildDisplayShared(ctx context.Context, source boun
 		// Continuation frames contain no member rows. Validate only the requester
 		// in the same snapshot and retain registry metadata without another batch.
 		if !hydrateMembers {
+			if !contribution && shared != nil && membership != nil && !metaHit {
+				ver := membership.Version()
+				shared.metaMu.Lock()
+				if shared.metaVersion != ver || shared.metaGuild == nil || shared.metaGuild.ID != g.ID {
+					shared.metaGuild = g
+					shared.metaVersion = ver
+					shared.metaOnlineGuildID = 0
+					shared.metaOnlineCount = 0
+					shared.metaOnlineSampled = 0
+					shared.metaOnlineValid = false
+				} else {
+					// Adopt the already-published immutable metadata pointer for the same
+					// (version, guildID) so concurrent cold-start readers share online counts.
+					g = shared.metaGuild
+				}
+				shared.metaMu.Unlock()
+			}
 			result = g
 			return nil
 		}
-		members := guild.SortedMembers(g)
 		if contribution {
-			members, err = guild.HongbaoContributionMembers(ctx, view.Settings, g)
+			members, err := guild.HongbaoContributionMembers(ctx, view.Settings, g)
 			if err != nil {
 				return err
 			}
+			g.Members = make(map[string]guild.Member, len(members))
+			for _, m := range members {
+				g.Members[m.CharacterID] = m
+			}
 		}
-		g.Members = make(map[string]guild.Member, len(members))
-		for _, m := range members {
+		// This projection owns its member map. Hydration does not need roster
+		// ordering; the protocol builder sorts once when serializing it.
+		for id, m := range g.Members {
 			c, found := characters[m.CharacterID]
 			if !found || c.AccountID != m.AccountID || c.DeleteFlag != 0 {
+				delete(g.Members, id)
 				continue
 			}
 			m.Name, m.Level, m.Job, m.GrowType = c.Name, c.Level, c.Job, strconv.FormatInt(c.GrowType, 10)
-			g.Members[m.CharacterID] = m
+			g.Members[id] = m
 		}
 		result = g
 		if serializeShared && membership != nil {

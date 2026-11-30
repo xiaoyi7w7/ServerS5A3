@@ -79,7 +79,7 @@ func (s *Service) deliverCurrentGuildChatNotice(ctx context.Context, peer curren
 		if !found || m.GuildID != guildID || m.AccountID != peer.account || !m.JoinedAt.Equal(peer.joinedAt) {
 			return guild.ErrNotMember
 		}
-		actor, found, err := repos.Character.Load(ctx, id)
+		actor, found, err := r.LoadCharacterIdentity(ctx, repos.Character, id)
 		if err != nil {
 			return err
 		}
@@ -119,7 +119,11 @@ func (s *Service) sendCurrentGuildChatFrameChecked(ctx context.Context, p *gameS
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	finishWrite, err := beginGameWriteBudgetLocked(p, ctx)
+	// Preparation, wire-lock waits and membership validation stay bounded by the
+	// 3s storage/prep ctx above. Once admitted to the codec/wire, give the socket
+	// write the independent transport budget (gameTransportWriteTimeout) so a
+	// nearly-expired prep deadline never closes a healthy recipient's TCP stream.
+	finishWrite, err := beginGameWriteBudgetLocked(p, nil)
 	if err != nil {
 		return err
 	}
@@ -164,7 +168,7 @@ func (s *Service) projectCurrentGuildChatContribution(identity boundGameSessionC
 		if income.Delivery.Slot < 0 || repos.Inventory == nil {
 			return guild.ErrContributionState
 		}
-		inventory, found, err := repos.Inventory.Load(ctx, id)
+		inventory, found, err := r.LoadInventorySlotKeys(ctx, repos.Inventory, id, []string{"0:" + strconv.Itoa(int(income.Delivery.Slot))}, nil)
 		if err != nil {
 			return err
 		}

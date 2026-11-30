@@ -143,6 +143,63 @@ func (b *FiendWarBattle) Clone() *FiendWarBattle {
 	return &c
 }
 
+// SameProjection reports whether both battles expose the same client-visible
+// board and battle lifecycle state. The internal pending event queue is a
+// transient Apply worklist and does not belong to the projection.
+func (b *FiendWarBattle) SameProjection(other *FiendWarBattle) bool {
+	if b == nil || other == nil {
+		return b == other
+	}
+	if b.Config != other.Config ||
+		!maps.Equal(b.Symbols, other.Symbols) ||
+		!maps.Equal(b.DungeonStates, other.DungeonStates) ||
+		!maps.Equal(b.GroupAreas, other.GroupAreas) ||
+		!maps.Equal(b.MemberAreas, other.MemberAreas) ||
+		!maps.Equal(b.ImprisonCounts, other.ImprisonCounts) ||
+		!maps.Equal(b.Retreats, other.Retreats) ||
+		!maps.Equal(b.FixtureMazes, other.FixtureMazes) ||
+		b.MerchantArea != other.MerchantArea ||
+		b.MerchantKind != other.MerchantKind ||
+		b.MerchantDuration != other.MerchantDuration ||
+		!b.MerchantExpiresAt.Equal(other.MerchantExpiresAt) ||
+		b.NextUnitID != other.NextUnitID ||
+		b.Complete != other.Complete ||
+		b.Failed != other.Failed ||
+		b.BossWindowDone != other.BossWindowDone {
+		return false
+	}
+	if len(b.Areas) != len(other.Areas) {
+		return false
+	}
+	for id, area := range b.Areas {
+		peer, ok := other.Areas[id]
+		if !ok || area.Enemy != peer.Enemy || area.Monster != peer.Monster ||
+			area.Group != peer.Group || area.Warning != peer.Warning ||
+			!area.Deadline.Equal(peer.Deadline) {
+			return false
+		}
+	}
+	if len(b.Timers) != len(other.Timers) {
+		return false
+	}
+	for key, timer := range b.Timers {
+		peer, ok := other.Timers[key]
+		if !ok || !timer.StartedAt.Equal(peer.StartedAt) || !timer.Deadline.Equal(peer.Deadline) {
+			return false
+		}
+	}
+	if len(b.RecoveryUntil) != len(other.RecoveryUntil) {
+		return false
+	}
+	for id, until := range b.RecoveryUntil {
+		peer, ok := other.RecoveryUntil[id]
+		if !ok || !until.Equal(peer) {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *FiendWarBattle) Value(name string) int      { return b.Symbols[b.Config.Symbols[name]] }
 func (b *FiendWarBattle) set(name string, value int) { b.setSymbol(b.Config.Symbols[name], value) }
 func (b *FiendWarBattle) setSymbol(id uint32, value int) {
@@ -631,6 +688,26 @@ func (b *FiendWarBattle) Abandon(dungeon int, now time.Time) error {
 		b.set("boss pattern state", 0)
 	}
 	return nil
+}
+
+// TickDue mirrors the three sources of timed work in Tick. The clock can
+// avoid copying the battle for rollback when there is no work to execute.
+func (b *FiendWarBattle) TickDue(now time.Time) bool {
+	if b.MerchantArea != 0 && !b.MerchantExpiresAt.IsZero() && !now.Before(b.MerchantExpiresAt) {
+		return true
+	}
+	for id := range b.Config.Areas {
+		area := b.Areas[id]
+		if area.Group != 0 && !area.Deadline.IsZero() && !now.Before(area.Deadline) {
+			return true
+		}
+	}
+	for _, timer := range b.Timers {
+		if !now.Before(timer.Deadline) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *FiendWarBattle) Tick(now time.Time) error {

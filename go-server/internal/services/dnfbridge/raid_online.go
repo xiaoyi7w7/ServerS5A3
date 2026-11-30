@@ -16,6 +16,7 @@ import (
 	"longheng.io/server/internal/modules/dnf/party"
 	dnfproto "longheng.io/server/internal/modules/dnf/protocol"
 	"longheng.io/server/internal/modules/dnf/raid"
+	"longheng.io/server/internal/platform/eventloop"
 )
 
 const (
@@ -33,6 +34,7 @@ type runtimeRaidState struct {
 	TailFlag        byte
 	Members         []runtimeRaidMemberState
 	Started         bool
+	Starting        bool
 	CurrentLayout   bool
 	CurrentUIFlags  [3]byte
 	Battle          *runtimeRaidBattle
@@ -379,7 +381,7 @@ func (s *Service) handleOnlineRequestRaidInfo(session *gameSession, body []byte)
 			return err
 		}
 		s.logGameEvent(session, "game-raid-info-sent", "raid_key", key, "mode", "current_ack1359", "selector", selector)
-		profileCtx, cancelProfiles := context.WithTimeout(context.Background(), createWriteTimeout)
+		profileCtx, cancelProfiles := context.WithTimeout(context.Background(), crossSceneProfileBatchTimeout(len(state.Members)))
 		defer cancelProfiles()
 		profiles := newCurrentRaidProfileBatch(s, profileCtx)
 		if err := s.sendCurrentRuntimeRaidProfilesIncrementalWithBatchForActors(session, state, profiles, nil); err != nil {
@@ -544,10 +546,8 @@ func (s *Service) finishOnlineRaidDeparture(session *gameSession, typ uint16, st
 			}
 		}
 	}
-	// During recruiting the profile cache is unchanged by removing one identity:
-	// one leader metadata refresh and one roster update suffice. Keep the
-	// established complete post-start refresh so battle rules remain unchanged.
-	if s.options.currentClientVersion == "official-24.9" && state.CurrentLayout && !state.Started {
+	// Removing one identity leaves the surviving profile rows unchanged.
+	if s.options.currentClientVersion == "official-24.9" && state.CurrentLayout {
 		if err := s.broadcastRuntimeRaidRoster(state); err != nil {
 			errs = append(errs, err)
 		}
@@ -579,7 +579,7 @@ func (s *Service) handleOnlineStartRaid(session *gameSession, typ uint16, body [
 		previous = now
 	}
 	sourceID := selectedCharacterID(session)
-	state, ok, err := s.startRuntimeRaidWithEntryCost(session)
+	state, entryCostChanges, ok, err := s.startRuntimeRaidWithEntryCostChanges(session)
 	markStage("prepare_and_admission")
 	if err != nil {
 		s.logGameEvent(session, "game-raid-start-rejected", "source_char_id", sourceID, "error", err)
@@ -622,27 +622,77 @@ func (s *Service) handleOnlineStartRaid(session *gameSession, typ uint16, body [
 		}
 	}
 	markStage("battle_projection")
-	// Reuse the verified container refresh only after a successful group commit.
-	// log/off emit exactly the established success sequence without this refresh.
-	if isCurrentFiendWarChannel(session) || s.raidStartEntryCostMode() == raidStartEntryCostGuardEnforce {
-		for _, member := range state.Members {
-			peer, found := s.onlineGameSession(member.CharID)
-			if member.CharID == sourceID {
-				peer, found = session, true
-			}
-			if found {
-				if err := s.sendSelectedCurrentContainerListsRefresh(peer, "raid_entry_cost_after_commit"); err != nil {
-					s.failRuntimeRaidRecipient(peer, "entry_cost_containers", err)
-				}
-			}
-		}
-	}
+	s.postRuntimeRaidEntryCostInventoryChanges(session, state, entryCostChanges)
 	markStage("entry_cost_containers")
 	s.logGameEvent(session, "game-raid-started",
 		"type", typ,
 		"raid_key", state.RaidKey,
 		"member_count", len(state.Members))
 	return nil
+}
+
+// Entry-cost admission already owns the exact rows debited by its group
+// transaction. Deliver one scoped incremental refresh on each recipient's own
+// event loop; a session without a loop runs inline through the same helper.
+func (s *Service) postRuntimeRaidEntryCostInventoryChanges(source *gameSession, state runtimeRaidState, changes raidEntryCostChanges) {
+	if s == nil || len(changes) == 0 {
+		return
+	}
+	for _, member := range state.Members {
+		refreshes := changes[member.CharID]
+		if len(refreshes) == 0 {
+			continue
+		}
+		peer, found := s.onlineGameSession(member.CharID)
+		if member.CharID == selectedCharacterID(source) {
+			peer, found = source, true
+		}
+		if !found {
+			continue
+		}
+		identity, bound := s.boundGameSessionCharacterSnapshot(peer)
+		if !bound || identity.character != member.CharID {
+			continue
+		}
+		refreshes = append([]alignedcmd.ItemSlotRefresh(nil), refreshes...)
+		s.submitRuntimeRaidEntryCostInventoryChange(peer, identity, refreshes, state.RaidKey)
+	}
+}
+
+func (s *Service) submitRuntimeRaidEntryCostInventoryChange(peer *gameSession, identity boundGameSessionCharacter, refreshes []alignedcmd.ItemSlotRefresh, raidKey uint32) {
+	if !s.boundGameSessionCharacterCurrent(identity) {
+		return
+	}
+	run := func() error {
+		if !s.boundGameSessionCharacterCurrent(identity) {
+			return nil
+		}
+		if err := s.sendSelectedIncrementalItemSlotRefreshes(peer, "raid_entry_cost_after_commit", refreshes); err != nil {
+			s.failRuntimeRaidRecipient(peer, "entry_cost_inventory", err)
+		}
+		return nil
+	}
+	err := s.tryPostGameSessionCharacterEvent(peer, "raid-entry-cost-inventory", identity.character, identity.generation, run)
+	if err == nil {
+		return
+	}
+	if errors.Is(err, eventloop.ErrQueueFull) {
+		// The caller must not wait for another player's saturated queue. One
+		// waiter per accepted entry-cost delta resumes as soon as capacity is
+		// available; the event keeps the captured generation and is discarded by
+		// the owner if that character has since been replaced.
+		go func() {
+			if !s.boundGameSessionCharacterCurrent(identity) || peer.loginRevoked.Load() {
+				return
+			}
+			err := s.postGameSessionCharacterEvent(peer, "raid-entry-cost-inventory", identity.character, identity.generation, run)
+			if err != nil && !isClosedGameSessionEventError(err) {
+				s.logGameEvent(peer, "game-raid-entry-cost-inventory-refresh-deferred", "raid_key", raidKey, "character_id", identity.character, "error", err)
+			}
+		}()
+		return
+	}
+	s.logGameEvent(peer, "game-raid-entry-cost-inventory-refresh-deferred", "raid_key", raidKey, "character_id", identity.character, "error", err)
 }
 
 func (s *Service) handleOnlineRejoinRaid(session *gameSession, typ uint16, body []byte) error {
@@ -674,7 +724,18 @@ func (s *Service) handleOnlineRejoinRaid(session *gameSession, typ uint16, body 
 	if err := s.sendGameUpperRawClassCodec(session, typ, []byte{1}, dnfproto.DefaultChannelClassification, true); err != nil {
 		return err
 	}
-	if err := s.broadcastRuntimeRaidRefresh(state); err != nil {
+	if s.options.currentClientVersion == "official-24.9" {
+		// A reconnect may reuse an ID and appearance revision on a new socket.
+		session.raidProfileView.clear()
+		for _, member := range state.Members {
+			if peer, ok := s.onlineGameSession(member.CharID); ok && peer != session {
+				peer.raidProfileView.forget(state, sourceID)
+			}
+		}
+		if err := s.broadcastRuntimeRaidProjectionForJoin(state, true, sourceID); err != nil {
+			return err
+		}
+	} else if err := s.broadcastRuntimeRaidRefresh(state); err != nil {
 		return err
 	}
 	if s.options.currentClientVersion == "official-24.9" && state.Started && state.Battle != nil {
@@ -757,9 +818,29 @@ func normalizeRuntimeRaidMemberState(state byte) byte {
 }
 
 func (s *Service) createRuntimeRaid(session *gameSession, sourceID uint16, req raid.InfoRequest) runtimeRaidState {
+	members, preload := s.preloadInitialRuntimeRaidMembers(session, sourceID)
 	s.raidMu.Lock()
 	defer s.raidMu.Unlock()
 	s.ensureRuntimeRaidMapsLocked()
+	if existing := s.runtimeRaidByMemberLocked(sourceID); existing != nil && existing.Starting {
+		return cloneRuntimeRaidState(*existing)
+	}
+	filtered := make([]runtimeRaidMemberState, 0, len(members))
+	if len(members) > 0 {
+		filtered = append(filtered, members[0])
+	}
+	if s.initialRuntimeRaidPreloadValidLocked(session, sourceID, preload) {
+		for _, member := range members[1:] {
+			if member.CharID == 0 || member.CharID == sourceID {
+				continue
+			}
+			if s.runtimeRaidByMemberLocked(member.CharID) != nil {
+				continue
+			}
+			member.SlotOrder = byte(len(filtered) % runtimeRaidGroupSize)
+			filtered = append(filtered, member)
+		}
+	}
 	s.removeRuntimeRaidMemberLocked(sourceID)
 	key := s.nextRuntimeRaidKeyLocked(session, sourceID)
 	state := runtimeRaidState{
@@ -768,8 +849,8 @@ func (s *Service) createRuntimeRaid(session *gameSession, sourceID uint16, req r
 		RouteOrRaidType: req.RouteOrRaidType,
 		NameBytes:       append([]byte(nil), req.NameBytes...),
 		TailFlag:        req.TailFlag,
+		Members:         filtered,
 	}
-	state.Members = s.initialRuntimeRaidMembersLocked(session, sourceID)
 	s.raids[key] = &state
 	return cloneRuntimeRaidState(state)
 }
@@ -778,7 +859,7 @@ func (s *Service) modifyRuntimeRaidInfo(sourceID uint16, req raid.InfoRequest) (
 	s.raidMu.Lock()
 	defer s.raidMu.Unlock()
 	state := s.runtimeRaidByMemberLocked(sourceID)
-	if state == nil || state.LeaderID != sourceID {
+	if state == nil || state.LeaderID != sourceID || state.Starting {
 		return runtimeRaidState{}, false
 	}
 	state.RouteOrRaidType = req.RouteOrRaidType
@@ -789,6 +870,10 @@ func (s *Service) modifyRuntimeRaidInfo(sourceID uint16, req raid.InfoRequest) (
 
 func (s *Service) removeRuntimeRaidMember(sourceID uint16) (runtimeRaidState, bool, bool) {
 	s.raidMu.Lock()
+	if existing := s.runtimeRaidByMemberLocked(sourceID); existing != nil && existing.Starting {
+		s.raidMu.Unlock()
+		return runtimeRaidState{}, false, false
+	}
 	state, removed, disbanded := s.removeRuntimeRaidMemberLocked(sourceID)
 	var snapshot runtimeRaidState
 	if state != nil {
@@ -822,116 +907,168 @@ func (s *Service) runtimeRaidForMember(sourceID uint16) (runtimeRaidState, bool)
 }
 
 func (s *Service) startRuntimeRaidWithEntryCost(session *gameSession) (runtimeRaidState, bool, error) {
+	state, _, ok, _, err := s.startRuntimeRaidWithEntryCostDetails(session)
+	return state, ok, err
+}
+
+func (s *Service) startRuntimeRaidWithEntryCostPhase(session *gameSession) (runtimeRaidState, bool, bool, error) {
+	state, _, ok, consumed, err := s.startRuntimeRaidWithEntryCostDetails(session)
+	return state, ok, consumed, err
+}
+
+func (s *Service) startRuntimeRaidWithEntryCostChanges(session *gameSession) (runtimeRaidState, raidEntryCostChanges, bool, error) {
+	state, changes, ok, _, err := s.startRuntimeRaidWithEntryCostDetails(session)
+	return state, changes, ok, err
+}
+
+func (s *Service) startRuntimeRaidWithEntryCostDetails(session *gameSession) (runtimeRaidState, raidEntryCostChanges, bool, bool, error) {
 	sourceID := selectedCharacterID(session)
-	// This bounded repository operation must finish before membership can change.
-	// Never acquire another raid lock from the transaction callback.
 	s.raidMu.Lock()
-	defer s.raidMu.Unlock()
 	state := s.runtimeRaidByMemberLocked(sourceID)
 	if state == nil || state.LeaderID != sourceID || len(state.Members) == 0 || len(state.Members) > currentRaidMemberMaximum(*state) {
-		return runtimeRaidState{}, false, &raidStartRejection{message: "请由团长确认攻坚队人数后开始攻坚"}
+		s.raidMu.Unlock()
+		return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "请由团长确认攻坚队人数后开始攻坚"}
+	}
+	if state.Starting {
+		s.raidMu.Unlock()
+		return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "攻坚队正在启动，请稍候"}
 	}
 	if state.Started {
 		if !s.currentRaidAuthenticated(session) || state.Battle == nil || state.Battle.MemberAccounts[sourceID] != s.accountIDForSession(session) || state.Battle.ChannelID != session.channel.ID || state.Battle.ChannelType != session.channel.Type {
-			return runtimeRaidState{}, false, nil
+			s.raidMu.Unlock()
+			return runtimeRaidState{}, nil, false, false, nil
 		}
 		ok, err := s.beginCurrentAntonNextPhaseLocked(state, time.Now())
 		if !ok || err != nil {
-			return runtimeRaidState{}, false, err
+			s.raidMu.Unlock()
+			return runtimeRaidState{}, nil, false, false, err
 		}
-		return cloneRuntimeRaidState(*state), true, nil
+		// A next-phase start never debits another ticket and therefore has no
+		// entry-cost inventory delta to refresh.
+		snapshot := cloneRuntimeRaidState(*state)
+		s.raidMu.Unlock()
+		return snapshot, nil, true, false, nil
 	}
-	membersBefore := append([]runtimeRaidMemberState(nil), state.Members...)
-	preserveSolo := s.options.currentClientVersion == "official-24.9" && runtimeRaidKeepsUneditedSolos(*state)
+	for _, member := range state.Members {
+		// A retained offline seat is not a paid admission. Bind/restore or
+		// expiry must resolve it before the current aggregate is frozen.
+		if seat, reserved := s.currentRaidDisconnects[member.CharID]; state.CurrentLayout && reserved && seat.Raid == state {
+			s.raidMu.Unlock()
+			return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "队员尚未重新连接，请等待队员归队", members: []uint16{member.CharID}}
+		}
+	}
+	// Mark Starting under raidMu so membership cannot mutate while bounded
+	// admission/entry-cost repository I/O runs without holding the global raid lock.
+	raidKey := state.RaidKey
+	state.Starting = true
+	working := cloneRuntimeRaidState(*state)
+	s.raidMu.Unlock()
+
+	startCommitted := false
+	defer func() {
+		if startCommitted {
+			return
+		}
+		s.raidMu.Lock()
+		if s.raids[raidKey] == state {
+			state.Starting = false
+		}
+		s.raidMu.Unlock()
+	}()
+
+	preserveSolo := s.options.currentClientVersion == "official-24.9" && runtimeRaidKeepsUneditedSolos(working)
 	var startProjection runtimeRaidState
 	if preserveSolo {
 		// Automatic admission seats do not request an ordinary party. Resolve
 		// actual parties and explicit recruiting placements before start changes
 		// the client projection from recruiting to active.
 		var intentErr error
-		startProjection, intentErr = s.prepareCurrentRaidStartPartyIntent(*state)
+		startProjection, intentErr = s.prepareCurrentRaidStartPartyIntent(working)
 		if intentErr != nil {
-			s.logGameEvent(session, "game-raid-start-party-intent-rejected", "raid_key", state.RaidKey, "reason", intentErr)
-			return runtimeRaidState{}, false, &raidStartRejection{message: "编队状态已变化，请重新确认队伍，每队最多4人", cause: intentErr}
+			s.logGameEvent(session, "game-raid-start-party-intent-rejected", "raid_key", working.RaidKey, "reason", intentErr)
+			return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "编队状态已变化，请重新确认队伍，每队最多4人", cause: intentErr}
 		}
+		working.Members = append([]runtimeRaidMemberState(nil), startProjection.Members...)
 	}
-	startCommitted := false
-	defer func() {
-		if startCommitted {
-			return
-		}
-		state.Members = membersBefore
-	}()
-	if preserveSolo {
-		state.Members = append([]runtimeRaidMemberState(nil), startProjection.Members...)
-	}
-	if normalizeRuntimeRaidMemberGroups(state) {
+	if normalizeRuntimeRaidMemberGroups(&working) {
 		s.logGameEvent(session, "game-raid-member-groups-normalized",
-			"raid_key", state.RaidKey,
-			"member_count", len(state.Members),
+			"raid_key", working.RaidKey,
+			"member_count", len(working.Members),
 			"source", "raid_start_default_group_assignment")
 	}
 	if preserveSolo {
-		for i := range state.Members {
-			state.Members[i].OrdinaryPartySolo = startProjection.Members[i].OrdinaryPartySolo
+		for i := range working.Members {
+			working.Members[i].OrdinaryPartySolo = startProjection.Members[i].OrdinaryPartySolo
 		}
 	}
-	if runtimeRaidHasOversizedGroup(*state) {
-		return runtimeRaidState{}, false, &raidStartRejection{message: "每个队伍最多编入4人，请调整编队"}
+	if runtimeRaidHasOversizedGroup(working) {
+		return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "每个队伍最多编入4人，请调整编队"}
 	}
-	seen := make(map[uint16]bool, len(state.Members))
-	for _, member := range state.Members {
+	seen := make(map[uint16]bool, len(working.Members))
+	for _, member := range working.Members {
 		if member.CharID == 0 {
-			return runtimeRaidState{}, false, &raidStartRejection{message: "攻坚队存在无效角色，请重新确认成员名单"}
+			return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "攻坚队存在无效角色，请重新确认成员名单"}
 		}
 		if seen[member.CharID] {
-			return runtimeRaidState{}, false, &raidStartRejection{message: "攻坚队成员重复，请重新确认成员名单", members: []uint16{member.CharID}}
+			return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "攻坚队成员重复，请重新确认成员名单", members: []uint16{member.CharID}}
 		}
-		if member.GroupIndex > currentRaidGroupMaximum(*state) {
-			return runtimeRaidState{}, false, &raidStartRejection{message: "队员组别无效，请重新调整编队", members: []uint16{member.CharID}}
-		}
-		// A retained offline seat is not a paid admission. Bind/restore or
-		// expiry must resolve it before the current aggregate is frozen.
-		if seat, reserved := s.currentRaidDisconnects[member.CharID]; state.CurrentLayout && reserved && seat.Raid == state {
-			return runtimeRaidState{}, false, &raidStartRejection{message: "队员尚未重新连接，请等待队员归队", members: []uint16{member.CharID}}
+		if member.GroupIndex > currentRaidGroupMaximum(working) {
+			return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "队员组别无效，请重新调整编队", members: []uint16{member.CharID}}
 		}
 		seen[member.CharID] = true
 	}
-	battle, err := s.prepareCurrentRaidBattle(session, cloneRuntimeRaidState(*state))
+	battle, err := s.prepareCurrentRaidBattle(session, cloneRuntimeRaidState(working))
 	if err != nil {
-		return runtimeRaidState{}, false, err
+		return runtimeRaidState{}, nil, false, false, err
 	}
-	waitingScope, err := s.prepareCurrentRaidWaitingBattleScope(session, *state, battle)
+	waitingScope, err := s.prepareCurrentRaidWaitingBattleScope(session, working, battle)
 	if err != nil {
-		return runtimeRaidState{}, false, err
+		return runtimeRaidState{}, nil, false, false, err
 	}
 	if err := s.onlinePlayers.requireRaidStartWaitingArea(waitingScope, ""); err != nil {
-		return runtimeRaidState{}, false, err
+		return runtimeRaidState{}, nil, false, false, err
 	}
 	allowed := false
+	var entryCostChanges raidEntryCostChanges
 	if battle != nil && battle.FiendWar != nil {
-		err = s.consumeCurrentFiendWarEntry(session, *state, battle)
+		entryCostChanges, err = s.consumeCurrentFiendWarEntryChanges(session, working, battle)
 		allowed = err == nil
 	} else {
-		entryState := cloneRuntimeRaidState(*state)
+		entryState := cloneRuntimeRaidState(working)
 		entryState.Battle = battle
-		allowed, err = s.guardRaidStartEntryCost(session, entryState)
+		allowed, entryCostChanges, err = s.guardRaidStartEntryCostChanges(session, entryState)
 	}
 	if err != nil || !allowed {
-		return runtimeRaidState{}, false, err
+		return runtimeRaidState{}, nil, false, false, err
 	}
 	// Normal current-client starts retain the resolved solo/explicit-placement
 	// intent. Other layouts keep their historical reset after all admission gates.
 	if !preserveSolo {
-		resetRuntimeRaidSoloProjection(state)
+		resetRuntimeRaidSoloProjection(&working)
 	}
+	s.raidMu.Lock()
+	defer s.raidMu.Unlock()
+	if s.raids[raidKey] != state {
+		return runtimeRaidState{}, nil, false, false, &raidStartRejection{message: "攻坚队状态已变化，请重新确认"}
+	}
+	liveUserStates := make(map[uint16]byte, len(state.Members))
+	for _, member := range state.Members {
+		liveUserStates[member.CharID] = member.UserState
+	}
+	for i := range working.Members {
+		if userState, ok := liveUserStates[working.Members[i].CharID]; ok {
+			working.Members[i].UserState = userState
+		}
+	}
+	state.Members = working.Members
 	state.Started = true
+	state.Starting = false
 	state.Battle = battle
 	if battle != nil {
 		s.onlinePlayers.bindRaidWaitingBattleInstance(waitingScope)
 	}
 	startCommitted = true
-	return cloneRuntimeRaidState(*state), true, nil
+	return cloneRuntimeRaidState(*state), entryCostChanges, true, true, nil
 }
 
 func (s *Service) rejoinRuntimeRaid(raidKey uint32, sourceID uint16) (runtimeRaidState, bool) {
@@ -939,21 +1076,38 @@ func (s *Service) rejoinRuntimeRaid(raidKey uint32, sourceID uint16) (runtimeRai
 		return runtimeRaidState{}, false
 	}
 	s.raidMu.Lock()
-	defer s.raidMu.Unlock()
 	state := s.raids[raidKey]
-	if state == nil {
+	if state == nil || state.Starting {
+		s.raidMu.Unlock()
+		return runtimeRaidState{}, false
+	}
+	if runtimeRaidMemberIndex(*state, sourceID) >= 0 {
+		snapshot := cloneRuntimeRaidState(*state)
+		s.raidMu.Unlock()
+		return snapshot, true
+	}
+	// Current rejoin restores an existing member; it is never an alternate
+	// way to bypass a leader's approval of a new application.
+	if state.CurrentLayout || len(state.Members) >= currentRaidMemberMaximum(*state) {
+		s.raidMu.Unlock()
+		return runtimeRaidState{}, false
+	}
+	s.raidMu.Unlock()
+
+	profile := s.loadRuntimeRaidMemberProfile(sourceID, runtimeRaidDefaultGroup, 0)
+
+	s.raidMu.Lock()
+	defer s.raidMu.Unlock()
+	state = s.raids[raidKey]
+	if state == nil || state.Starting {
 		return runtimeRaidState{}, false
 	}
 	if runtimeRaidMemberIndex(*state, sourceID) < 0 {
-		// Current rejoin restores an existing member; it is never an alternate
-		// way to bypass a leader's approval of a new application.
-		if state.CurrentLayout {
+		if state.CurrentLayout || len(state.Members) >= currentRaidMemberMaximum(*state) {
 			return runtimeRaidState{}, false
 		}
-		if len(state.Members) >= currentRaidMemberMaximum(*state) {
-			return runtimeRaidState{}, false
-		}
-		state.Members = append(state.Members, s.newRuntimeRaidMemberLocked(sourceID, runtimeRaidDefaultGroup, nextRuntimeRaidSlot(*state, runtimeRaidDefaultGroup)))
+		profile.SlotOrder = nextRuntimeRaidSlot(*state, runtimeRaidDefaultGroup)
+		state.Members = append(state.Members, profile)
 	}
 	return cloneRuntimeRaidState(*state), true
 }
@@ -983,7 +1137,7 @@ func (s *Service) moveRuntimeRaidMember(sourceID uint16, memberID uint16, target
 	s.raidMu.Lock()
 	defer s.raidMu.Unlock()
 	state := s.runtimeRaidByMemberLocked(sourceID)
-	if state == nil || state.LeaderID != sourceID {
+	if state == nil || state.LeaderID != sourceID || state.Starting {
 		return runtimeRaidState{}, false, false
 	}
 	index := runtimeRaidMemberIndex(*state, memberID)
@@ -1081,12 +1235,16 @@ func (s *Service) broadcastRuntimeRaidProjectionWithAppearance(
 	includeAppearance bool,
 	refreshLeaderMetadata bool,
 ) error {
+	profileCtx, cancelProfiles := context.WithTimeout(context.Background(), crossSceneProfileBatchTimeout(len(state.Members)))
+	defer cancelProfiles()
+	return s.broadcastRuntimeRaidProjectionInContext(profileCtx, state, includeProfiles, joined, includeAppearance, refreshLeaderMetadata)
+}
+
+func (s *Service) broadcastRuntimeRaidProjectionInContext(profileCtx context.Context, state runtimeRaidState, includeProfiles bool, joined uint16, includeAppearance, refreshLeaderMetadata bool) error {
 	body, err := s.buildRuntimeRaidRosterBody(state)
 	if err != nil {
 		return err
 	}
-	profileCtx, cancelProfiles := context.WithTimeout(context.Background(), createWriteTimeout)
-	defer cancelProfiles()
 	profiles := newCurrentRaidProfileBatch(s, profileCtx)
 	// Profile identity uses its bounded admitted-member memo. Inventory remains
 	// a fresh committed read scoped to this broadcast.
@@ -1106,7 +1264,7 @@ func (s *Service) broadcastRuntimeRaidProjectionWithAppearance(
 				continue
 			}
 		}
-		if includeProfiles {
+		if includeProfiles && profiles.ctx.Err() == nil {
 			var actors map[uint16]bool
 			if !includeAppearance {
 				actors = map[uint16]bool{}
@@ -1119,7 +1277,10 @@ func (s *Service) broadcastRuntimeRaidProjectionWithAppearance(
 			}
 			if err := sendProfiles(session, state, profiles, actors); err != nil {
 				s.failRuntimeRaidRecipient(session, "profiles", err)
-				continue
+				if !errors.Is(err, errRaidProfilePreparation) || profiles.ctx.Err() == nil {
+					continue
+				}
+				// The preparation budget expired. The committed roster still goes out.
 			}
 		}
 		if err := s.sendGameUpperRawClassCodec(session, raid.RaidMemberRefreshMsgID, body, 0, true); err != nil {
@@ -1193,19 +1354,163 @@ func (s *Service) applyRuntimeRaidParties(state runtimeRaidState) error {
 	return nil
 }
 
-func (s *Service) initialRuntimeRaidMembersLocked(session *gameSession, sourceID uint16) []runtimeRaidMemberState {
-	members := []runtimeRaidMemberState{s.newRuntimeRaidMemberLocked(sourceID, runtimeRaidDefaultGroup, 0)}
+type initialRuntimeRaidPreload struct {
+	hasLeaderIdentity bool
+	leaderIdentity    boundGameSessionCharacter
+	hasManagedParty   bool
+	managedPartyID    uint16
+	managedPartyRev   uint64
+	cachedPartyID     int
+	cachedMemberIDs   []uint16
+	memberIdentities  map[uint16]boundGameSessionCharacter
+}
+
+func (s *Service) preloadInitialRuntimeRaidMembers(session *gameSession, sourceID uint16) ([]runtimeRaidMemberState, initialRuntimeRaidPreload) {
+	preload := initialRuntimeRaidPreload{}
+	if session != nil {
+		if id, bound := s.boundGameSessionCharacterSnapshot(session); bound && id.character == sourceID {
+			preload.hasLeaderIdentity = true
+			preload.leaderIdentity = id
+		}
+	}
+	if manager := s.runtimePartyManagerForService(); manager != nil && sourceID != 0 {
+		if snap, found := manager.SnapshotByUser(sourceID, 0); found {
+			preload.hasManagedParty = true
+			preload.managedPartyID = snap.ID
+			preload.managedPartyRev = snap.MembershipRevision
+		}
+	}
 	state := runtimePartyStateSnapshot(session)
-	for _, member := range runtimePartyMembers(state) {
+	preload.cachedPartyID = state.PartyID
+	partyMembers := runtimePartyMembers(state)
+	preload.cachedMemberIDs = make([]uint16, 0, len(partyMembers))
+	for _, member := range partyMembers {
+		preload.cachedMemberIDs = append(preload.cachedMemberIDs, member.UserID)
+	}
+	members := []runtimeRaidMemberState{s.loadRuntimeRaidMemberProfile(sourceID, runtimeRaidDefaultGroup, 0)}
+	for _, member := range partyMembers {
 		if member.UserID == 0 || member.UserID == sourceID || len(members) >= raid.MaxAttackPartyMembers {
 			continue
 		}
-		members = append(members, s.newRuntimeRaidMemberLocked(member.UserID, runtimeRaidDefaultGroup, byte(len(members)%runtimeRaidGroupSize)))
+		if id, ok := s.onlineGameSessionCharacterSnapshot(member.UserID); ok {
+			if preload.memberIdentities == nil {
+				preload.memberIdentities = make(map[uint16]boundGameSessionCharacter)
+			}
+			preload.memberIdentities[member.UserID] = id
+		}
+		members = append(members, s.loadRuntimeRaidMemberProfile(member.UserID, runtimeRaidDefaultGroup, byte(len(members)%runtimeRaidGroupSize)))
 	}
+	return members, preload
+}
+
+func (s *Service) initialRuntimeRaidPreloadValidLocked(session *gameSession, sourceID uint16, preload initialRuntimeRaidPreload) bool {
+	if preload.hasLeaderIdentity && !s.boundGameSessionCharacterCurrent(preload.leaderIdentity) {
+		return false
+	}
+	if manager := s.runtimePartyManagerForService(); manager != nil && sourceID != 0 {
+		liveSnap, liveManaged := manager.SnapshotByUser(sourceID, 0)
+		if preload.hasManagedParty {
+			if !liveManaged || liveSnap.ID != preload.managedPartyID || liveSnap.MembershipRevision != preload.managedPartyRev {
+				return false
+			}
+		} else if liveManaged {
+			return false
+		}
+	}
+	liveCached := runtimePartyStateSnapshot(session)
+	if liveCached.PartyID != preload.cachedPartyID {
+		return false
+	}
+	liveCachedMembers := runtimePartyMembers(liveCached)
+	if len(liveCachedMembers) != len(preload.cachedMemberIDs) {
+		return false
+	}
+	for i, member := range liveCachedMembers {
+		if member.UserID != preload.cachedMemberIDs[i] {
+			return false
+		}
+	}
+	for _, identity := range preload.memberIdentities {
+		if !s.boundGameSessionCharacterCurrent(identity) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) anyStartingRuntimeRaidMemberLocked(ids ...uint16) bool {
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if raid := s.runtimeRaidByMemberLocked(id); raid != nil && raid.Starting {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) anyStartingRuntimeRaidMember(ids ...uint16) bool {
+	if s == nil || len(ids) == 0 {
+		return false
+	}
+	s.raidMu.Lock()
+	defer s.raidMu.Unlock()
+	if s.anyStartingRuntimeRaidMemberLocked(ids...) {
+		return true
+	}
+	if manager := s.runtimePartyManagerForService(); manager != nil {
+		for _, id := range ids {
+			if id == 0 {
+				continue
+			}
+			if snap, found := manager.SnapshotByUser(id, 0); found {
+				for _, m := range snap.Members {
+					if raid := s.runtimeRaidByMemberLocked(m.UserID); raid != nil && raid.Starting {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// runPartyMutationWithoutStartingRaid enforces the raid Starting freeze across
+// ordinary-party manager mutations while preserving the raidMu -> manager.mu
+// lock order. Mutations are pure in-memory operations with zero DB/wire I/O.
+func (s *Service) runPartyMutationWithoutStartingRaid(ids []uint16, mutate func() party.RuntimePartyResult) (party.RuntimePartyResult, bool) {
+	if s == nil {
+		return mutate(), true
+	}
+	s.raidMu.Lock()
+	defer s.raidMu.Unlock()
+	if s.anyStartingRuntimeRaidMemberLocked(ids...) {
+		return party.RuntimePartyResult{Reason: "raid_starting"}, false
+	}
+	if manager := s.runtimePartyManagerForService(); manager != nil {
+		for _, id := range ids {
+			if id == 0 {
+				continue
+			}
+			if snap, found := manager.SnapshotByUser(id, 0); found {
+				for _, m := range snap.Members {
+					if raid := s.runtimeRaidByMemberLocked(m.UserID); raid != nil && raid.Starting {
+						return party.RuntimePartyResult{Reason: "raid_starting"}, false
+					}
+				}
+			}
+		}
+	}
+	return mutate(), true
+}
+
+func (s *Service) initialRuntimeRaidMembersLocked(session *gameSession, sourceID uint16) []runtimeRaidMemberState {
+	members, _ := s.preloadInitialRuntimeRaidMembers(session, sourceID)
 	return members
 }
 
-func (s *Service) newRuntimeRaidMemberLocked(charID uint16, group byte, slot byte) runtimeRaidMemberState {
+func (s *Service) loadRuntimeRaidMemberProfile(charID uint16, group byte, slot byte) runtimeRaidMemberState {
 	member := runtimeRaidMemberState{
 		CharID:     charID,
 		Name:       csharpSelectCharacterName(charID),
@@ -1226,6 +1531,10 @@ func (s *Service) newRuntimeRaidMemberLocked(charID uint16, group byte, slot byt
 		}
 	}
 	return member
+}
+
+func (s *Service) newRuntimeRaidMemberLocked(charID uint16, group byte, slot byte) runtimeRaidMemberState {
+	return s.loadRuntimeRaidMemberProfile(charID, group, slot)
 }
 
 func (s *Service) sendRaidCommandFailure(session *gameSession, typ uint16) error {
@@ -1650,7 +1959,7 @@ func (s *Service) synchronizeOrdinaryPartyRaidGroups(partyState alignedcmd.Party
 	}
 	s.raidMu.Lock()
 	raid := s.runtimeRaidByMemberLocked(partyState.UserID)
-	if raid == nil {
+	if raid == nil || raid.Starting {
 		s.raidMu.Unlock()
 		return false
 	}

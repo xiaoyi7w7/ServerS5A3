@@ -8,6 +8,9 @@ func (s *Service) logTownSelectorDiagnostic(kind string, fields ...any) {
 	if phase == "" {
 		return
 	}
+	if !s.verboseDiagnosticsEnabled() && townSelectorRoutineSuccess(kind) {
+		return
+	}
 	args := []any{"kind", kind, "phase", phase}
 	for i := 0; i+1 < len(fields); i += 2 {
 		key, ok := fields[i].(string)
@@ -23,12 +26,28 @@ func (s *Service) logTownSelectorDiagnostic(kind string, fields ...any) {
 	s.logInfo("dnfbridge town selector diagnostic", args...)
 }
 
+// These are the normal selector decisions seen on routine entry and return
+// traffic. Rejections, blocked paths, deferred readiness, suppression and
+// failed projections remain visible in quiet mode.
+func townSelectorRoutineSuccess(kind string) bool {
+	switch kind {
+	case "game-dungeon-select-party-context",
+		"game-enter-select-dungeon-state-send",
+		"game-upper-town-enter-select-origin-bound",
+		"game-party-enter-select-member-self-prepared",
+		"game-party-enter-select-follower-synchronized":
+		return true
+	default:
+		return false
+	}
+}
+
 // Only bounded scalar fields from the selector call sites are retained. Never
 // format arbitrary values: Stringer/error implementations may contain payloads
 // or credentials even when passed under an otherwise allowed field name.
 func townSelectorDiagnosticFieldAllowed(key string, value any) bool {
 	switch key {
-	case "conn_id", "source", "reason", "response", "failure_class", "reply_suppressed_reason", "town_context_ready_reason", "source_area", "member_area":
+	case "conn_id", "source", "reason", "response", "failure_class", "error_kind", "reply_suppressed_reason", "town_context_ready_reason", "source_area", "member_area":
 		text, ok := value.(string)
 		if !ok || len(text) > 256 {
 			return false
@@ -47,7 +66,8 @@ func townSelectorDiagnosticFieldAllowed(key string, value any) bool {
 			return true
 		}
 	case "request_driven", "transport", "town_context_ready", "position_valid", "origin_bound", "prepared", "reply_planned", "is_leader", "fanout", "leader_driven",
-		"session_is_character_directory_owner", "enter_select_sent", "enter_select_ack_sent", "enter_select_context_sent":
+		"session_is_character_directory_owner", "enter_select_sent", "enter_select_ack_sent", "enter_select_context_sent",
+		"member_in_dungeon", "member_town_ready":
 		_, ok := value.(bool)
 		return ok
 	}

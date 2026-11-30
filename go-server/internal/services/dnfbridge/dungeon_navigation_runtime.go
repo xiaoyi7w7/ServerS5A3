@@ -8,7 +8,9 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
+	"golang.org/x/text/encoding/simplifiedchinese"
 	"longheng.io/server/internal/modules/dnf/alignedcmd"
 	"longheng.io/server/internal/modules/dnf/dnfenum"
 	dnfdungeon "longheng.io/server/internal/modules/dnf/dungeon"
@@ -17,6 +19,8 @@ import (
 )
 
 const currentSelectDungeonEntryLevelTooLowReason byte = 14
+const dungeonRuntimeCommitFailedSite = "dungeon_runtime_commit_failed"
+const dungeonFollowerRuntimeCommitFailedSite = "party_follower_runtime_commit_failed_before_leader_commit"
 
 // 进图前置校验失败必须**回包**：旧实现只在等级不足档回拒绝包，其余失败
 // （疲劳不足 / 疲劳不可知 / 队伍超限 / 其它）只记一条
@@ -481,6 +485,28 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 		s.dispatchRoutedPartyEnterAsLeader(leaderSession, session, body, routedRequest)
 		return nil
 	}
+	if prepared == nil && currentCompletedTownReturnPendingSettlement(session) {
+		err := errors.New("leader completed dungeon return has not settled in town")
+		if fanoutParty || routed != nil {
+			refusalCtx, refusalCancel := context.WithTimeout(context.Background(), createWriteTimeout)
+			s.answerRoutedPartyEntryOwnerOnRefusal(refusalCtx, session, partyStateAtRequest, routed, request,
+				currentTownEnterSelectReasonCompletedReturnTailPending,
+				"entry_town_return_unsettled",
+				currentSelectDungeonInvalidSelectionStateReason,
+				err)
+			refusalCancel()
+		}
+		return s.refuseDungeonSelectEntry(
+			session,
+			request,
+			currentTownEnterSelectReasonCompletedReturnTailPending,
+			"entry_town_return_unsettled",
+			currentSelectDungeonInvalidSelectionStateReason,
+			err,
+			"party_id", partyStateAtRequest.PartyID,
+			"error_kind", "leader_town_return_unsettled",
+		)
+	}
 	if prepared == nil && fanoutParty {
 		var admissionErr error
 		nativeAdmissionDeferred, admissionErr = s.deferPartyNativeConnectionAdmission(session, body, partyStateAtRequest, routed, admitted, nativeProof)
@@ -491,7 +517,11 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 			return nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
+	entryTimeout := createWriteTimeout
+	if fanoutParty {
+		entryTimeout = partyDungeonEntryPreflightTimeout(len(runtimePartyMembers(partyStateAtRequest)))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), entryTimeout)
 	defer cancel()
 	if prepared == nil {
 		if err := s.validateCurrentRiftPartyUnlock(ctx, session, partyStateAtRequest, int64(request.DungeonID)); err != nil {
@@ -523,11 +553,13 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 		var err error
 		preparedFollowers, err = s.prepareRuntimePartyDungeonEntry(ctx, session, partyStateAtRequest, request, runtime, scene)
 		if err != nil {
+			errorKind := partyDungeonPreflightErrorKind(err)
 			s.logGameEvent(session, "game-party-dungeon-entry-blocked",
 				"char_id", session.selectedCharacterID,
 				"dungeon_id", runtime.Dungeon.ID,
 				"difficulty", request.Difficulty,
 				"reason", "party_entry_preflight_failed_before_any_member_commit",
+				"error_kind", errorKind,
 				"error", err)
 			// 文档段 104：整队进图在提交之前被拒绝时**必须回包并解掉队员的挂起态**。
 			// 改动前这里是静默 `return nil` —— 队长与队员两个客户端都收不到任何包，
@@ -548,6 +580,7 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 				err,
 				"party_id", partyStateAtRequest.PartyID,
 				"party_member_count", len(runtimePartyMembers(partyStateAtRequest)),
+				"error_kind", errorKind,
 			)
 		}
 	}
@@ -633,10 +666,42 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 			"maze_index", runtime.MazeIndex)
 	}
 	if prepared == nil {
+		if err := s.preparePartyEntryActorBatch(ctx, session, runtime, preparedFollowers); err != nil {
+			reason, class := currentSelectDungeonEntryFailureReason(err)
+			s.answerRoutedPartyEntryOwnerOnRefusal(ctx, session, partyStateAtRequest, routed, request,
+				"party_entry_actor_preparation_failed", class, reason, err)
+			return s.refuseDungeonSelectEntryValidation(session, request, err)
+		}
 		// Recheck immediately before the first entry asset mutation. Repository
 		// preflight can outlive the reply or race a town leave/leader handoff.
 		if nativeProof != nil && !s.partyNativeProofCurrent(nativeProof) {
 			return s.refusePartyNativeConnectionAdmission(session, body, partyStateAtRequest, routed, errors.New("native connection proof changed before entry commit"))
+		}
+		if len(preparedFollowers) > 0 && runtime.antonHatcheryTransfer == nil {
+			if err := s.synchronizePreparedPartyFollowersEnterSelect(ctx, session, partyStateAtRequest, preparedFollowers, false); err != nil {
+				errorKind := partyDungeonPreflightErrorKind(err)
+				s.logGameEvent(session, "game-party-dungeon-entry-blocked",
+					"char_id", session.selectedCharacterID,
+					"dungeon_id", runtime.Dungeon.ID,
+					"difficulty", request.Difficulty,
+					"reason", "party_entry_preflight_failed_before_any_member_commit",
+					"error_kind", errorKind,
+					"error", err)
+				reason, class := currentSelectDungeonEntryFailureReason(err)
+				s.answerRoutedPartyEntryOwnerOnRefusal(ctx, session, partyStateAtRequest, routed, request,
+					"party_entry_preflight_failed_before_any_member_commit", class, reason, err)
+				return s.refuseDungeonSelectEntry(
+					session,
+					request,
+					"party_entry_preflight_failed_before_any_member_commit",
+					class,
+					reason,
+					err,
+					"party_id", partyStateAtRequest.PartyID,
+					"party_member_count", len(runtimePartyMembers(partyStateAtRequest)),
+					"error_kind", errorKind,
+				)
+			}
 		}
 		if err := s.commitCurrentGuildDungeonEntryFatigue(ctx, session, runtime, scene, preparedFollowers); err != nil {
 			return s.refuseDungeonSelectEntryValidation(session, request, err)
@@ -664,7 +729,7 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 				"char_id", session.selectedCharacterID,
 				"dungeon_id", runtime.Dungeon.ID,
 				"difficulty", request.Difficulty,
-				"reason", "party_follower_runtime_commit_failed_before_leader_commit",
+				"reason", dungeonFollowerRuntimeCommitFailedSite,
 				"error", err)
 			// 文档段 104 的"晚期错误"：队员的进图运行时已经提交过（失败时由
 			// commitRuntimePartyPreparedFollowers 回滚掉了），队长的进图还没提交。改动前这里
@@ -673,9 +738,9 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 			// 发起者（队长）同一形状的拒绝包。见 party_entry_refusal_before_commit.go。
 			reason, class := currentSelectDungeonEntryFailureReason(err)
 			s.answerRoutedPartyEntryOwnerOnRefusal(ctx, session, partyStateAtRequest, routed, request,
-				"party_follower_runtime_commit_failed_before_leader_commit", class, reason, err)
+				dungeonFollowerRuntimeCommitFailedSite, class, reason, err)
 			return s.refuseDungeonSelectEntry(session, request,
-				"party_follower_runtime_commit_failed_before_leader_commit",
+				dungeonFollowerRuntimeCommitFailedSite,
 				class,
 				reason,
 				err,
@@ -690,16 +755,12 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 			// 掉），再解挂：两名客户端都还在等这条流程的结果。
 			reason, class := currentSelectDungeonEntryFailureReason(err)
 			s.answerRoutedPartyEntryOwnerOnRefusal(ctx, session, partyStateAtRequest, routed, request,
-				"dungeon_runtime_commit_failed", class, reason, err)
+				dungeonRuntimeCommitFailedSite, class, reason, err)
 			if errors.Is(err, dnfdungeon.ErrDailyEntryLimit) || errors.Is(err, dnfdungeon.ErrDayDungeonClosed) || errors.Is(err, dnfdungeon.ErrEntryItemConsumeInsufficient) {
 				return s.refuseDungeonSelectEntryValidation(session, request, err)
 			}
-			s.logGameEvent(session, "game-dungeon-select-blocked",
-				"dungeon_id", request.DungeonID,
-				"maze_index", runtime.MazeIndex,
-				"reason", "dungeon_runtime_commit_failed",
-				"error", err)
-			return nil
+			return s.refuseDungeonSelectEntry(session, request, dungeonRuntimeCommitFailedSite,
+				class, reason, err, "maze_index", runtime.MazeIndex)
 		}
 	}
 	// 到这里队长自己的 runtime 也提交成功了：这一队真的进图，这次路由请求的挂起态到此结清
@@ -755,7 +816,12 @@ func (s *Service) handleDungeonSelectUpperPlannedWithNativeAdmission(
 	if err := s.sendCurrentDungeonResourceState(session, runtime, "select_dungeon_after_op16_ack_before_op27"); err != nil {
 		return err
 	}
-	if err := s.sendCurrentPreDungeonContextPlayerState(session, "select_dungeon_after_op5_before_op27"); err != nil {
+	if len(runtime.entryActorRows) > 0 {
+		err = s.sendPartyEntryActorBatch(ctx, session, runtime, "select_dungeon_after_op5_before_op27")
+	} else {
+		err = s.sendCurrentPreDungeonContextPlayerState(session, "select_dungeon_after_op5_before_op27")
+	}
+	if err != nil {
 		return err
 	}
 	// 厂商 packet_order ①（`…op2-mode1-all-op11-remotes-op3-all…`）：`op2` mode1 之后、
@@ -1013,6 +1079,9 @@ func (s *Service) sendPartyDungeonEntryTailAfterOp28(
 	if err := s.sendCurrentGuildPracticeDefeatedLocalActors(session, runtime); err != nil {
 		return err
 	}
+	if err := s.sendPartyDungeonPreDefeatedActorsLocked(session, runtime); err != nil {
+		return err
+	}
 	s.logGameEvent(session, "game-upper-current-dungeon-start-op29-committed",
 		"char_id", session.selectedCharacterID,
 		"dungeon_id", runtime.Dungeon.ID,
@@ -1116,6 +1185,56 @@ func (s *Service) logDungeonEntryStepFailure(
 		"entry_mode", entryMode,
 		"symptom_if_last_line", "client_loading_bar_vanishes_without_actor_models",
 		"error", err)
+}
+
+func partyDungeonEntryPreflightTimeout(memberCount int) time.Duration {
+	if memberCount <= 1 {
+		return createWriteTimeout
+	}
+	timeout := createWriteTimeout + time.Duration(memberCount)*time.Second
+	if timeout > 8*time.Second {
+		return 8 * time.Second
+	}
+	return timeout
+}
+
+func partyDungeonPreflightErrorKind(err error) string {
+	if err == nil {
+		return "unknown"
+	}
+	_, class := currentSelectDungeonEntryFailureReason(err)
+	if class != "" && class != "entry_unavailable" {
+		return class
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "preflight_deadline"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "preflight_cancelled"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "not present in the leader town channel/area"):
+		return "member_area_mismatch"
+	case strings.Contains(msg, "no resident game session"):
+		return "member_offline"
+	case strings.Contains(msg, "stale party state"), strings.Contains(msg, "membership changed"):
+		return "member_stale_party"
+	case strings.Contains(msg, currentTownEnterSelectReasonCompletedReturnTailPending):
+		return "member_town_return_unsettled"
+	case strings.Contains(msg, "selector is not ready"):
+		return "member_selector_not_ready"
+	case strings.Contains(msg, "prepare party member") && strings.Contains(msg, "selector"):
+		return "member_selector_sync_failed"
+	case strings.Contains(msg, "topology mismatch"), strings.Contains(msg, "room count mismatch"), strings.Contains(msg, "map mismatch"):
+		return "topology_mismatch"
+	case strings.Contains(msg, "town return origin"):
+		return "member_town_origin_missing"
+	case strings.Contains(msg, "anton hatchery"):
+		return "anton_transfer_mismatch"
+	default:
+		return "other"
+	}
 }
 
 func (s *Service) prepareRuntimePartyDungeonEntry(
@@ -1246,12 +1365,27 @@ func (s *Service) prepareRuntimePartyDungeonEntry(
 			}
 		}
 	}
+	return prepared, nil
+}
+
+// synchronizePreparedPartyFollowersEnterSelect emits follower selector packets
+// (op15/op36/op27) only after every fallible entry preflight and native-proof
+// check has passed, so a late refusal never leaves followers with half-entered
+// selector state.
+func (s *Service) synchronizePreparedPartyFollowersEnterSelect(
+	ctx context.Context,
+	leader *gameSession,
+	state alignedcmd.PartyState,
+	prepared []*runtimePartyPreparedDungeonEntry,
+	inRunTransfer bool,
+) error {
+	if leader == nil || inRunTransfer {
+		return nil
+	}
 	for _, member := range prepared {
-		if inRunTransfer {
-			continue
-		}
 		ready := false
-		err := s.callGameSession(ctx, member.session, "runtime-party-dungeon-selector-preflight", func() error {
+		memberCtx, memberCancel := context.WithTimeout(ctx, createWriteTimeout)
+		err := s.callGameSession(memberCtx, member.session, "runtime-party-dungeon-selector-preflight", func() error {
 			if !member.current() {
 				return errors.New("party selector preflight membership changed")
 			}
@@ -1264,14 +1398,15 @@ func (s *Service) prepareRuntimePartyDungeonEntry(
 			)
 			return prepareErr
 		})
+		memberCancel()
 		if err != nil {
-			return nil, fmt.Errorf("prepare party member %d selector: %w", member.session.selectedCharacterID, err)
+			return fmt.Errorf("prepare party member %d selector: %w", member.session.selectedCharacterID, err)
 		}
 		if !ready {
-			return nil, fmt.Errorf("party member %d selector is not ready", member.session.selectedCharacterID)
+			return fmt.Errorf("party member %d selector is not ready", member.session.selectedCharacterID)
 		}
 	}
-	return prepared, nil
+	return nil
 }
 
 func applyRuntimePartyDungeonEntryPlan(
@@ -1706,11 +1841,27 @@ func (s *Service) refuseDungeonSelectEntry(
 	if suppressed {
 		fields = append(fields, "reply_suppressed_reason", suppressedReason)
 	}
+	if siteReason != "" {
+		setLauncherDiagnosticReasonCode(session, siteReason)
+	} else if class != "" {
+		setLauncherDiagnosticReasonCode(session, class)
+	}
 	s.logGameEvent(session, "game-dungeon-select-blocked", fields...)
 	if suppressed {
 		return nil
 	}
-	return s.sendSelectDungeonFailureForError(session, reason, memberSlot, err)
+	if sendErr := s.sendSelectDungeonFailureForError(session, reason, memberSlot, err); sendErr != nil {
+		return sendErr
+	}
+	// 通用 0x01 可能没有可见提示。队长和原路由请求者各自只在拒绝包写成功后收到系统文字。
+	if (siteReason == dungeonRuntimeCommitFailedSite || siteReason == dungeonFollowerRuntimeCommitFailedSite) && class == "entry_unavailable" {
+		message, encodeErr := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("地下城入场未能完成。"))
+		if encodeErr != nil {
+			return encodeErr
+		}
+		return s.sendGameUpperRawClass(session, currentAreaChatNotifyOpcode, buildBroadcastSystemNoticeBody(message), 0)
+	}
+	return nil
 }
 
 // dungeonSelectRefusalSuppression 报告 `refuseDungeonSelectEntry` 对这条请求会不会真的
@@ -1988,6 +2139,18 @@ func (s *Service) handleDungeonMoveRequestLocked(
 		return fmt.Errorf("%w: queued party move belongs to a different instance", errDungeonMoveRuntimeOwnerMismatch)
 	}
 	plan, err := s.planCurrentDungeonMove(runtime, request)
+	if err != nil && errors.Is(err, worldmap.ErrRunCurrentRoomNotCleared) && runtime.Room != nil {
+		repaired, cleared := runtime.Room.ReconcileDefeatedHostiles(runtime.Session)
+		if repaired > 0 && cleared {
+			s.logInfo("dnfbridge dungeon room clear reconciled on move",
+				"conn_id", session.connID,
+				"char_id", session.selectedCharacterID,
+				"dungeon_id", runtime.Dungeon.ID,
+				"maze_index", runtime.MazeIndex,
+				"repaired_count", repaired)
+			plan, err = s.planCurrentDungeonMove(runtime, request)
+		}
+	}
 	if err != nil {
 		diagnosticReason = "move_preflight_rejected"
 		if diagnostic != nil {
@@ -1997,6 +2160,21 @@ func (s *Service) handleDungeonMoveRequestLocked(
 		source := plan.Source.Coordinate.String()
 		if hasCurrentScene {
 			source = currentScene.Coordinate.String()
+		}
+		if errors.Is(err, worldmap.ErrRunCurrentRoomNotCleared) && runtime.partyInstance != nil {
+			now := time.Now()
+			if runtime.lastMoveBlockedWarnAt.IsZero() || now.Sub(runtime.lastMoveBlockedWarnAt) >= 10*time.Second {
+				runtime.lastMoveBlockedWarnAt = now
+				s.logWarn("dnfbridge party dungeon move blocked room not cleared",
+					"conn_id", session.connID,
+					"char_id", session.selectedCharacterID,
+					"dungeon_id", runtime.Dungeon.ID,
+					"maze_index", runtime.MazeIndex,
+					"source", source,
+					"next_x", request.NextX,
+					"next_y", request.NextY,
+					"request_source", requestSource)
+			}
 		}
 		s.logGameEvent(session, "game-dungeon-move-blocked",
 			"dungeon_id", runtime.Dungeon.ID,
@@ -2283,6 +2461,11 @@ func (s *Service) handleDungeonMoveRequestLocked(
 	if err := s.sendCurrentGuildPracticeDefeatedLocalActors(session, runtime); err != nil {
 		return err
 	}
+	if plan.PayloadMode != currentDungeonStartMapPayloadCached {
+		if err := s.sendPartyDungeonPreDefeatedActorsLocked(session, runtime); err != nil {
+			return err
+		}
+	}
 	// FINISH_LOADING's main class0 state and op30 completion are room-scoped.
 	// Keep the player/equipment/skill initialization gates intact: an ordinary
 	// room move only needs the next room's loading completion, not a new actor.
@@ -2314,5 +2497,28 @@ func (s *Service) handleDungeonMoveRequestLocked(
 		"room_cleared", committedScene.Cleared,
 		"request_source", requestSource,
 		"finish_loading_main_state_rearmed", true)
+	return nil
+}
+
+// sendPartyDungeonPreDefeatedActorsLocked 在共享组队房间 op29 提交后，对进房前已被队友
+// 打死的怪补发无掉落权威 op38，避免后进房成员画面残留已死怪。
+func (s *Service) sendPartyDungeonPreDefeatedActorsLocked(session *gameSession, runtime *runtimeDungeonState) error {
+	if runtime == nil || runtime.partyInstance == nil || runtime.Room == nil {
+		return nil
+	}
+	targets := runtime.Room.DefeatedDeathTargets()
+	if len(targets) == 0 {
+		return nil
+	}
+	recipientObjectKey := currentSceneActorObjectKey(session.selectedCharacterID)
+	for _, target := range targets {
+		body, err := buildCurrentDungeonDeathNotificationBodyWithDrops(target.ObjectKey, target.ResponseKind, nil)
+		if err != nil {
+			return err
+		}
+		if err := s.sendGameUpperRawClass(session, uint16(dnfenum.CmdPacketNotifyDieMonster), partyDungeonDeathBodyForRecipient(runtime, body, recipientObjectKey), 0); err != nil {
+			return err
+		}
+	}
 	return nil
 }

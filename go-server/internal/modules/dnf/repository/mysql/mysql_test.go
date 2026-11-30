@@ -23,7 +23,10 @@ type fakeSQLDB struct {
 	execErr    error
 	execResult sql.Result
 	pingErr    error
+	joinedRead bool
 }
+
+func (f *fakeSQLDB) SupportsSettingsJoinedRead() bool { return f.joinedRead }
 
 func (f *fakeSQLDB) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
 	f.execs = append(f.execs, fakeSQLCall{
@@ -265,6 +268,17 @@ func assignFakeSQLValue(dest any, value any) error {
 		default:
 			return errors.New("unsupported fake sql null int64 value")
 		}
+	case *sql.NullBool:
+		if value == nil {
+			*out = sql.NullBool{}
+			return nil
+		}
+		switch v := value.(type) {
+		case bool:
+			*out = sql.NullBool{Bool: v, Valid: true}
+		default:
+			return errors.New("unsupported fake sql null bool value")
+		}
 	case *time.Time:
 		if value == nil {
 			*out = time.Time{}
@@ -349,6 +363,23 @@ func TestMySQLCharacterFindIDByNameIgnoresSoftDeletedRows(t *testing.T) {
 	}
 	call := requireExecContaining(t, sqlDB, "`dnf_s1_r1`.`dnf_characters`")
 	assertContains(t, call.Query, "WHERE name = ? AND delete_flag = 0")
+}
+
+func TestMySQLCharacterFindIdentityByNameUsesOneQuery(t *testing.T) {
+	sqlDB := &fakeSQLDB{rows: []fakeSQLRow{{values: []any{"88", "account-1"}}}}
+	repos := newTestMySQLGroup(t, sqlDB)
+	directory := repos.Character.(repository.CharacterIdentityByNameReader)
+	before := len(sqlDB.execs)
+	id, account, found, err := directory.FindIdentityByName(context.Background(), " receiver ")
+	if err != nil || !found || id != "88" || account != "account-1" {
+		t.Fatalf("recipient identity = %q, %q, %t, %v", id, account, found, err)
+	}
+	calls := sqlDB.execs[before:]
+	if len(calls) != 1 || len(calls[0].Args) != 1 || calls[0].Args[0] != "receiver" {
+		t.Fatalf("expected one name query: %+v", calls)
+	}
+	assertContains(t, calls[0].Query, "SELECT character_id, account_id FROM ")
+	assertContains(t, calls[0].Query, "WHERE name = ? AND delete_flag = 0")
 }
 
 func TestMySQLCharacterSaveFieldsOnlyUpdatesDirtyColumns(t *testing.T) {

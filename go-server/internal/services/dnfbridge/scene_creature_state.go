@@ -307,7 +307,7 @@ func (s *Service) sendSelectedActorMode0AppearanceRefreshGuarded(session *gameSe
 }
 
 func (s *Service) sendSelectedActorMode0AppearanceWithBuffPolicy(session *gameSession, operation string, sequence string, current func() bool, committedWear bool) (bool, error) {
-	invalidateCurrentCrossSceneAppearance(session)
+	s.invalidateTownMode0Actor(session)
 	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
 	defer cancel()
 	// 穿脱装备/换时装的关键路径：这一段是**纯读**（durable 写入已在 ACK 之前完成），
@@ -321,6 +321,7 @@ func (s *Service) sendSelectedActorMode0AppearanceWithBuffPolicy(session *gameSe
 	if charID == 0 || charID != session.selectedCharacterID || !hasCharacter {
 		return false, fmt.Errorf("selected actor mode0 appearance refresh could not load selected actor")
 	}
+	ownerChannel := currentSelectedActorAppearanceOwnerContext(session)
 	mode0Body, err := s.buildCurrentSceneObjectListBodyForSessionInContextStrict(
 		ctx,
 		session,
@@ -328,11 +329,12 @@ func (s *Service) sendSelectedActorMode0AppearanceWithBuffPolicy(session *gameSe
 		charName,
 		character,
 		hasCharacter,
-		currentSelectedActorAppearanceOwnerContext(session),
+		ownerChannel,
 	)
 	if err != nil {
 		return false, err
 	}
+	preserveActiveDungeonSceneObjectUserState(session, charID, ownerChannel, mode0Body)
 	if current != nil && !current() {
 		return false, nil
 	}
@@ -362,7 +364,7 @@ func (s *Service) sendSelectedActorMode0AppearanceWithBuffPolicy(session *gameSe
 }
 
 func (s *Service) sendSelectedActorAppearanceRefresh(session *gameSession, operation string, sequence string) error {
-	invalidateCurrentCrossSceneAppearance(session)
+	s.invalidateTownMode0Actor(session)
 	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
 	defer cancel()
 	charID, charName, character, hasCharacter := s.selectedCharacterForEnter(ctx, session)
@@ -382,6 +384,7 @@ func (s *Service) sendSelectedActorAppearanceRefresh(session *gameSession, opera
 	if err != nil {
 		return err
 	}
+	preserveActiveDungeonSceneObjectUserState(session, charID, ownerChannel, mode0Body)
 	var legacyRepo dnfrepo.LegacyUserInfoRepository
 	if repositories, ok := s.repositoryGroup(); ok {
 		legacyRepo = repositories.LegacyUserInfo
@@ -435,7 +438,7 @@ func (s *Service) sendSelectedActorMode1AppearanceWithBuffPolicy(session *gameSe
 // Town transitions own a resumable metadata/item/growth suffix. They defer
 // the creature notification until that cursor has committed the new op105.
 func (s *Service) sendSelectedActorMode1AppearanceWithPostState(session *gameSession, operation string, sequence string, committedWear, refreshCreature bool) error {
-	invalidateCurrentCrossSceneAppearance(session)
+	s.invalidateTownMode0Actor(session)
 	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
 	defer cancel()
 	charID, _, character, hasCharacter := s.selectedCharacterForEnter(ctx, session)

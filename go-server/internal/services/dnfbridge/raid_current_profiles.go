@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"longheng.io/server/internal/modules/dnf/raid"
+	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 )
 
 // currentRaidProfileSendView is connection-local. A replacement connection
@@ -34,9 +35,12 @@ func currentRaidProfileMemberSignature(state runtimeRaidState, member runtimeRai
 		state.RaidKey, member.CharID, member.Level, member.Job, member.GrowType, member.Name)
 }
 
-func (s *Service) currentRaidProfileAppearanceSignatures(state runtimeRaidState) map[uint16]string {
+func (s *Service) currentRaidProfileAppearanceSignatures(state runtimeRaidState, actors map[uint16]bool) map[uint16]string {
 	signatures := make(map[uint16]string, len(state.Members))
 	for _, member := range state.Members {
+		if actors != nil && !actors[member.CharID] {
+			continue
+		}
 		signature := currentRaidProfileMemberSignature(state, member) + "|offline"
 		if actor, ok := s.onlineGameSession(member.CharID); ok {
 			signature = fmt.Sprintf("%s|%d", currentRaidProfileMemberSignature(state, member), currentCrossSceneAppearanceRevision(actor))
@@ -179,7 +183,7 @@ func (v *currentRaidProfileSendView) clear() {
 // manager. Supply that cache before any roster lookup, using real repository
 // properties and the authorized directory object's advertised namespace.
 func (s *Service) sendCurrentRuntimeRaidProfiles(session *gameSession, state runtimeRaidState) error {
-	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), crossSceneProfileBatchTimeout(len(state.Members)))
 	defer cancel()
 	return s.sendCurrentRuntimeRaidProfilesIncrementalWithBatchForActors(session, state, newCurrentRaidProfileBatch(s, ctx), nil)
 }
@@ -209,7 +213,7 @@ func (s *Service) sendCurrentRuntimeRaidProfilesWithBatchForActors(session *game
 	if !s.currentRaidInfoContextVisible(session, state) {
 		return nil
 	}
-	appearanceSignatures := s.currentRaidProfileAppearanceSignatures(state)
+	appearanceSignatures := s.currentRaidProfileAppearanceSignatures(state, actors)
 	// Full delivery is also the first observation for a newly bound connection.
 	// Initialize the same per-connection view used by incremental delivery before
 	// marking successful rows, otherwise the first reopen payload cannot be
@@ -254,7 +258,7 @@ func (s *Service) sendCurrentRuntimeRaidProfilesIncrementalWithBatchForActors(se
 	if !visible() {
 		return nil
 	}
-	appearanceSignatures := s.currentRaidProfileAppearanceSignatures(state)
+	appearanceSignatures := s.currentRaidProfileAppearanceSignatures(state, actors)
 	profileMembers, appearanceMembers := session.raidProfileView.plan(
 		state, session.selectedCharacterID, session.characterGeneration, s.accountIDForSession(session),
 		session.sceneBootstrapActorGeneration, appearanceSignatures, actors,
@@ -329,17 +333,19 @@ func (s *Service) currentRuntimeRaidProfileBodyForMembers(
 		if !available || repos.Character == nil {
 			return nil, nil
 		}
-		character, found, err := repos.Character.Load(ctx, strconv.Itoa(int(member.CharID)))
+		id := strconv.Itoa(int(member.CharID))
+		snap, found, err := dnfrepo.LoadCharacterMirrorStats(ctx, repos.Character, id, dnfrepo.CharacterGrowTypeStatKey)
 		if err != nil {
 			return nil, err
 		}
-		if !found || character.CharacterID != strconv.Itoa(int(member.CharID)) || character.Level <= 0 || character.Level > 65535 {
+		if !found || snap.CharacterID != id || snap.Level <= 0 || snap.Level > 65535 {
 			continue
 		}
-		job, err := strconv.ParseUint(character.Job, 10, 8)
+		job, err := strconv.ParseUint(snap.Job, 10, 8)
 		if err != nil {
 			continue
 		}
+		character := dnfrepo.CharacterRecord{CharacterID: snap.CharacterID, Name: snap.Name, Job: snap.Job, Level: snap.Level, Stats: snap.Stats}
 		row := raid.CurrentProfileRecord{CharKey: member.CharID, Channel: byte(state.RaidKey >> 16), Server: byte(state.RaidKey >> 24), Level: uint16(character.Level), Job: byte(job), Grow: characterGrowTypeByte(character), Name: character.Name}
 		// Missing/oversized names must not be replaced by a synthetic character.
 		if _, err := raid.BuildCurrentRaidProfilesBody([]raid.CurrentProfileRecord{row}); err != nil {

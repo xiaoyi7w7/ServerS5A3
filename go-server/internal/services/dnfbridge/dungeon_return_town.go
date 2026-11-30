@@ -176,6 +176,21 @@ func (s *Service) handleDungeonBackToVillage(session *gameSession, body []byte) 
 		)
 		return nil
 	}
+	if isPartyDungeonInitialEntryLoadingPendingLocked(session, runtime) {
+		partyID := runtime.partyInstance.key.PartyID
+		instanceID := runtime.partyInstance.id
+		dungeonID := runtime.Dungeon.ID
+		session.dungeon.mu.Unlock()
+		setLauncherDiagnosticReasonCode(session, "stale_back_to_village_during_initial_party_loading")
+		s.logGameEvent(session, "game-dungeon-back-to-village-blocked",
+			"char_id", session.selectedCharacterID,
+			"dungeon_id", dungeonID,
+			"party_id", partyID,
+			"instance_id", instanceID,
+			"request_msg_id", uint16(dnfenum.CmdPacketBack2Village),
+			"reason", "stale_back_to_village_during_initial_party_loading")
+		return nil
+	}
 	defer session.dungeon.mu.Unlock()
 	if runtime.townReturnPending {
 		if b := session.tagTournamentBattle; b != nil && !b.returnRosterSent && runtime.townReturnOp24Sent {
@@ -738,15 +753,9 @@ func (s *Service) sendCurrentCompletedDungeonReturnToTown(
 		// （party_town_return.go:92），"最后一个成员到位后重建同屏"永远是 no-op，
 		// 两个人回城后互相看不见。默认档登记城镇同屏 + 作废本会话的副本运行键；
 		// 回退档一个字段都不改。见 dungeon_party_completion_return_town_presence.go。
-		published := s.publishCompletedDungeonReturnTownPresence(session, transition, "completed_town_route")
-		// The completed op72 route has no guaranteed trailing op15. A party of
-		// one still needs its realtime actor state restored after town presence
-		// becomes ready; the generic completion fanout intentionally skips it.
-		if state := runtimePartyStateSnapshot(session); published && state.PartyID > 0 && len(runtimePartyMembers(state)) == 1 {
-			if err := s.rebuildRuntimePartyTownCoPresenceAfterReturn(session, source+"_single_party_town_restore"); err != nil {
-				return err
-			}
-		}
+		// The presence rebind already sends op153 then op9, including retained
+		// single-member parties. Rebuilding again would replace that fresh record.
+		s.publishCompletedDungeonReturnTownPresence(session, transition, "completed_town_route")
 	}
 
 	s.logGameEvent(session, "game-dungeon-completed-town-route-committed",
@@ -765,6 +774,27 @@ func (s *Service) sendCurrentCompletedDungeonReturnToTown(
 func cloneCurrentDungeonTownTransition(transition currentDungeonTownTransition) currentDungeonTownTransition {
 	transition.Body = append([]byte(nil), transition.Body...)
 	return transition
+}
+
+// isPartyDungeonInitialEntryLoadingPendingLocked reports whether session is
+// still behind the initial shared party loading barrier for a freshly committed
+// active dungeon runtime (before any room transition or loading release).
+// Caller holds session.dungeon.mu.
+func isPartyDungeonInitialEntryLoadingPendingLocked(session *gameSession, runtime *runtimeDungeonState) bool {
+	if session == nil || runtime == nil || runtime.Session == nil || runtime.partyInstance == nil {
+		return false
+	}
+	if runtime.Session.Snapshot().Run.Status != worldmap.DungeonRunActive || runtime.loadingRoomVisit != 0 {
+		return false
+	}
+	gates := session.finishLoadingGateSnapshot()
+	if gates.State || gates.PostFinish {
+		return false
+	}
+	session.pendingPostStartMapMu.Lock()
+	pending := session.pendingPostStartMapPlacement
+	session.pendingPostStartMapMu.Unlock()
+	return pending != nil && pending.Runtime == runtime
 }
 
 func resetCurrentDungeonReturnAttempt(runtime *runtimeDungeonState) {
@@ -861,6 +891,25 @@ func (s *Service) commitPendingDungeonReturnForExpectedSceneRequest(session *gam
 	}
 	snapshot := runtime.Session.Snapshot()
 	deadlineOwner := runtime.raidDeadlineReturn
+	if deadlineOwner == nil && runtime.townReturnRequestMsgID != uint16(dnfenum.CmdPacketLeaveParty) &&
+		isPartyDungeonInitialEntryLoadingPendingLocked(session, runtime) {
+		partyID := runtime.partyInstance.key.PartyID
+		instanceID := runtime.partyInstance.id
+		dungeonID := runtime.Dungeon.ID
+		reqMsgID := runtime.townReturnRequestMsgID
+		resetCurrentDungeonReturnAttempt(runtime)
+		session.dungeon.mu.Unlock()
+		setLauncherDiagnosticReasonCode(session, "stale_town_confirmation_during_initial_party_loading")
+		s.logGameEvent(session, "game-dungeon-back-to-village-blocked",
+			"char_id", session.selectedCharacterID,
+			"dungeon_id", dungeonID,
+			"party_id", partyID,
+			"instance_id", instanceID,
+			"request_msg_id", reqMsgID,
+			"source", source,
+			"reason", "stale_town_confirmation_during_initial_party_loading")
+		return nil
+	}
 	if deadlineOwner != nil {
 		if snapshot.Run.Status == worldmap.DungeonRunCompleted {
 			if !s.currentRaidCompletedMapTownReturnReady(session, runtime) {
@@ -995,6 +1044,7 @@ func (s *Service) commitPendingDungeonReturnForExpectedSceneRequest(session *gam
 			s.disbandRuntimePartyOnDungeonLeaderExit(session, leaderExitInstance, leaderExitCharacterID, "back_to_village_committed")
 		}
 		if committedStatus == worldmap.DungeonRunAbandoned {
+			setLauncherDiagnosticReasonCode(session, "dungeon_giveup_party_left")
 			if err := s.leaveRuntimePartyOnMemberGiveup(session, leaderExitInstance); err != nil {
 				s.logGameEvent(session, "game-party-member-giveup-projection-failed", "char_id", leaderExitCharacterID, "error", err)
 			}
@@ -1152,6 +1202,7 @@ func resetDungeonReturnSceneGates(session *gameSession) {
 	session.selectPreviewActorRemoved = false
 	session.preDungeonContextPlayerStateSent = false
 	session.deferredDungeonUserStateObjectKey = 0
+	session.dungeonUserStateActive.Store(false)
 	session.setFinishLoadingGates(finishLoadingGates{})
 	session.returnTownFinishLoadingAckOnly = false
 }
@@ -1208,6 +1259,7 @@ func resetDungeonEntrySceneGates(session *gameSession) {
 	session.postStartMapPlayerStateSent = false
 	clearDeferredSelectedActorGuardianGemRowRefresh(session)
 	session.deferredDungeonUserStateObjectKey = 0
+	session.dungeonUserStateActive.Store(false)
 	session.setFinishLoadingGates(finishLoadingGates{})
 	session.returnTownFinishLoadingAckOnly = false
 }

@@ -116,7 +116,7 @@ func (s *Service) sendUpperCSharpSelectInit(session *gameSession, request []byte
 				characterID = strconv.Itoa(int(charID))
 			}
 			var err error
-			selectedQuests, hasSelectedQuests, err = repos.Quest.Load(ctx, characterID)
+			selectedQuests, hasSelectedQuests, err = dnfrepo.LoadQuestActivePlanning(ctx, repos.Quest, characterID)
 			if err != nil {
 				hasSelectedQuests = false
 				s.logGameEvent(session, "game-upper-select-character-quest-load-failed",
@@ -387,6 +387,13 @@ func (s *Service) sendUpperCSharpSelectInit(session *gameSession, request []byte
 							"char_id", charID,
 							"error", optionErr)
 					}
+				}
+				if _, err := s.syncCurrentAwakeningAvatarOption(session, charID); err != nil {
+					s.logWarn("dnfbridge awakening avatar entry sync deferred",
+						"conn_id", session.connID,
+						"char_id", charID,
+						"source", "select_character_after_ack_tutorial_before_op15",
+						"error", err)
 				}
 				if err := timing.measureProjection(selectProjectionTutorial, func() error {
 					return s.sendEnterSelectDungeonState(session, "select_character_after_ack_15", false, false)

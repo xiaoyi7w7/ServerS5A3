@@ -99,7 +99,7 @@ func (s *Service) freezeCurrentDungeonCardRewardStateLocked(
 		character := runtime.Character
 		if owner != session.selectedCharacterID {
 			var loadErr error
-			character, loadErr = s.loadDimensionDropCharacter(owner)
+			character, loadErr = s.loadDimensionDropCareerCharacter(owner)
 			if loadErr != nil {
 				return dungeonCardItemReward{}, false, loadErr
 			}
@@ -660,7 +660,7 @@ func (s *Service) deliverCurrentDungeonSelectedCardRewardLocked(
 			return errDungeonCardAssetOwnerUnavailable
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
-		character, found, err := repositories.Character.Load(ctx, strconv.Itoa(int(session.selectedCharacterID)))
+		character, found, err := dnfrepo.LoadCharacterMirrorStats(ctx, repositories.Character, strconv.Itoa(int(session.selectedCharacterID)), "gold")
 		cancel()
 		if err != nil {
 			return err

@@ -2,6 +2,7 @@ package dnfbridge
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"time"
 
@@ -44,21 +45,39 @@ func currentGuildMemberChannelByte(channel int) byte {
 }
 
 func (s *Service) currentGuildOnlineChannels(g *dnfguild.Guild, requester *gameSession) map[string]byte {
-	online := map[string]byte{}
-	if g == nil {
-		return online
+	if g == nil || len(g.Members) == 0 {
+		return nil
 	}
+	online := make(map[string]byte, len(g.Members))
 	for id, m := range g.Members {
-		numericID, err := strconv.ParseUint(id, 10, 16)
-		if err != nil || numericID == 0 {
-			continue
-		}
-		peer, ok := s.onlineGameSessionCharacterSnapshot(uint16(numericID))
-		if ok && peer.session.conn != nil && s.accountIDForSession(peer.session) == m.AccountID && s.boundGameSessionCharacterCurrent(peer) {
-			online[id] = currentGuildMemberChannelByte(peer.session.channel.ID)
+		if channel, ok := s.currentGuildOnlineMemberChannel(id, m); ok {
+			online[id] = channel
 		}
 	}
 	return online
+}
+func (s *Service) currentGuildOnlineCount(g *dnfguild.Guild, requester *gameSession) int {
+	if g == nil {
+		return 0
+	}
+	count := 0
+	for id, m := range g.Members {
+		if _, ok := s.currentGuildOnlineMemberChannel(id, m); ok {
+			count++
+		}
+	}
+	return count
+}
+func (s *Service) currentGuildOnlineMemberChannel(id string, m dnfguild.Member) (byte, bool) {
+	numericID, err := strconv.ParseUint(id, 10, 16)
+	if err != nil || numericID == 0 {
+		return 0, false
+	}
+	peer, ok := s.onlineGameSessionCharacterSnapshot(uint16(numericID))
+	if ok && peer.session.conn != nil && s.accountIDForSession(peer.session) == m.AccountID && s.boundGameSessionCharacterCurrent(peer) {
+		return currentGuildMemberChannelByte(peer.session.channel.ID), true
+	}
+	return 0, false
 }
 
 // The caller must already own the selected town-scene lock. Do not call the
@@ -68,7 +87,7 @@ func (s *Service) writeCurrentGuildManagementState(session *gameSession, g *dnfg
 }
 
 func (s *Service) writeCurrentGuildManagementProjection(session *gameSession, g *dnfguild.Guild, notifyMembership bool) error {
-	return s.writeCurrentGuildManagementProjectionWithOnline(session, g, len(s.currentGuildOnlineChannels(g, session)), s.gameplayNow(), notifyMembership)
+	return s.writeCurrentGuildManagementProjectionWithOnline(session, g, s.currentGuildOnlineCount(g, session), s.gameplayNow(), notifyMembership)
 }
 
 func (s *Service) writeCurrentGuildManagementProjectionWithOnline(session *gameSession, g *dnfguild.Guild, onlineCount int, sampledAt time.Time, notifyMembership bool) error {
@@ -113,7 +132,7 @@ func (s *Service) sendCurrentGuildManagementState(session *gameSession, g *dnfgu
 // A roster query also runs when opening the hongbao tab. Keep its model and
 // buff refresh, without replaying login/membership-change notifications.
 func (s *Service) sendCurrentGuildManagementProjection(session *gameSession, g *dnfguild.Guild, notifyMembership bool) error {
-	return s.sendCurrentGuildManagementProjectionWithOnline(session, g, len(s.currentGuildOnlineChannels(g, session)), s.gameplayNow(), notifyMembership)
+	return s.sendCurrentGuildManagementProjectionWithOnline(session, g, s.currentGuildOnlineCount(g, session), s.gameplayNow(), notifyMembership)
 }
 
 func (s *Service) sendCurrentGuildManagementProjectionWithOnline(session *gameSession, g *dnfguild.Guild, onlineCount int, sampledAt time.Time, notifyMembership bool) error {
@@ -268,7 +287,22 @@ func (s *Service) handleCurrentGuildMemberListObserved(session *gameSession, opc
 	return s.handleCurrentGuildMemberListObservedShared(session, opcode, source, nil)
 }
 
-func (s *Service) handleCurrentGuildMemberListObservedShared(session *gameSession, opcode uint16, source string, shared *guildPresenceReadCache) (result error) {
+func (s *Service) handleCurrentGuildMemberListObservedShared(session *gameSession, opcode uint16, source string, shared *guildPresenceReadCache) error {
+	bound, ok := s.boundGameSessionCharacterSnapshot(session)
+	if !ok {
+		if source == "client" {
+			s.markCurrentGuildMemberListRequested(session)
+		}
+		return s.sendGameUpperFailure(session, opcode, currentGuildGenericError)
+	}
+	return s.handleCurrentGuildMemberListObservedBoundShared(bound, 0, opcode, source, shared)
+}
+
+func (s *Service) handleCurrentGuildMemberListObservedBoundShared(bound boundGameSessionCharacter, expectedGuildID uint32, opcode uint16, source string, shared *guildPresenceReadCache) (result error) {
+	session := bound.session
+	if session == nil {
+		return nil
+	}
 	started := s.performanceStart()
 	var readTime, buildTime, writeTime time.Duration
 	defer func() {
@@ -284,17 +318,16 @@ func (s *Service) handleCurrentGuildMemberListObservedShared(session *gameSessio
 	}()
 	s.logInfo("dnfbridge guild roster request", "conn_id", session.connID,
 		"char_id", session.selectedCharacterID, "opcode", opcode)
-	session.guild.mu.Lock()
-	session.guild.memberListRequested = true
-	session.guild.mu.Unlock()
+	if source == "client" {
+		s.markCurrentGuildMemberListRequested(session)
+	}
+	if !s.boundGameSessionCharacterCurrent(bound) {
+		return nil
+	}
 	ctx, cancel := s.currentGuildContext()
 	defer cancel()
 	full := opcode == uint16(dnfenum.CmdPacketGuildMemerList) || opcode == uint16(dnfenum.CmdPacketGuildAllMemberList)
 	cursor := opcode == uint16(dnfenum.CmdPacketGuildAllMemberList) || opcode == uint16(dnfenum.CmdPacketGuildAllMemberListNext)
-	bound, ok := s.boundGameSessionCharacterSnapshot(session)
-	if !ok {
-		return s.sendGameUpperFailure(session, opcode, currentGuildGenericError)
-	}
 	readStart := s.performanceStart()
 	g, err := s.readCurrentGuildDisplayShared(ctx, bound, false, full, shared)
 	if !readStart.IsZero() {
@@ -304,7 +337,13 @@ func (s *Service) handleCurrentGuildMemberListObservedShared(session *gameSessio
 		return nil
 	}
 	if err != nil {
+		if expectedGuildID != 0 {
+			return err
+		}
 		return s.sendGameUpperFailure(session, opcode, currentGuildGenericError)
+	}
+	if expectedGuildID != 0 && (g == nil || g.ID != expectedGuildID) {
+		return nil
 	}
 	return s.sendCurrentGuildRosterDisplayShared(ctx, bound, g, opcode, full, cursor, source, false, shared, &buildTime, &writeTime)
 }
@@ -316,11 +355,51 @@ func (s *Service) sendCurrentGuildRosterDisplay(ctx context.Context, bound bound
 
 func (s *Service) sendCurrentGuildRosterDisplayShared(ctx context.Context, bound boundGameSessionCharacter, g *dnfguild.Guild, opcode uint16, full, cursor bool, source string, notifyMembership bool, shared *guildPresenceReadCache, buildTime, writeTime *time.Duration) error {
 	session := bound.session
+	if session == nil || !s.boundGameSessionCharacterCurrent(bound) {
+		return nil
+	}
+	// channelExitAcknowledged is protected by townMu. Establish that the scene
+	// is still eligible before paying for either priming phase, with a blocking
+	// check for the client's own request and a non-blocking check for optional
+	// cross-session projections.
+	if source == "client" {
+		session.townMu.Lock()
+	} else if !session.townMu.TryLock() {
+		return nil
+	}
+	sceneEligible := !session.channelExitAcknowledged && s.boundGameSessionCharacterCurrent(bound)
+	session.townMu.Unlock()
+	if !sceneEligible {
+		return nil
+	}
 	online, sampledAt := shared.sharedOnlineChannels(s, g)
-	if full || notifyMembership {
-		if primeErr := s.primeCurrentWeddingGuildRosterForBound(ctx, bound, g); primeErr != nil {
-			s.logGameEvent(session, "game-wedding-guild-roster-prime-deferred", "error", primeErr)
+	shouldPrime := full || notifyMembership || s.hasIncompleteGuildRosterPrime(bound, g)
+	primeWriteCtx := ctx
+	if session != nil {
+		// Keep admitted priming socket writes on the independent transport budget
+		// (gameTransportWriteTimeout) rather than the 3s guild query ctx.
+		primeWriteCtx = session.gameTransportContext()
+	}
+	var weddingPrimeSpent time.Duration
+	if shouldPrime {
+		primeStarted := time.Now()
+		primeCtx, primeCancel, primeAllowed := newGuildRosterPrimeContext(ctx, time.Now(), guildSameChannelPrimeMaxDuration, guildSameChannelPrimeMinCtxHeadway)
+		defer primeCancel()
+		if primeAllowed {
+			if primeErr := s.primeCurrentWeddingGuildRosterForBoundWithBudget(primeCtx, primeWriteCtx, bound, g); primeErr != nil {
+				s.logGameEvent(session, "game-wedding-guild-roster-prime-deferred", "error", primeErr)
+				if (errors.Is(primeErr, context.DeadlineExceeded) || errors.Is(primeErr, context.Canceled)) && (ctx == nil || ctx.Err() == nil) {
+					s.setWeddingGuildRosterPrimeIncomplete(bound, g, true)
+				}
+			} else {
+				s.setWeddingGuildRosterPrimeIncomplete(bound, g, false)
+			}
+		} else {
+			s.setWeddingGuildRosterPrimeIncomplete(bound, g, true)
 		}
+		weddingPrimeSpent = time.Since(primeStarted)
+	}
+	if full || notifyMembership {
 		if err := s.sendCurrentGuildManagementProjectionWithOnline(session, g, len(online), sampledAt, notifyMembership); err != nil {
 			return err
 		}
@@ -337,31 +416,63 @@ func (s *Service) sendCurrentGuildRosterDisplayShared(ctx context.Context, bound
 	buildStart := s.performanceStart()
 	chunks := shared.sharedRosterChunks(s, g, opcode, full, cursor, online, sampledAt, byte(s.channelAdvertiseID()))
 	s.performanceEnd(perfGuildProjectionBuild, buildStart, nil)
-	if !buildStart.IsZero() {
+	if !buildStart.IsZero() && buildTime != nil {
 		*buildTime = time.Since(buildStart)
 	}
-	// EXIT and these roster frames share the scene fence, just like NOTI127.
-	if source == "client" {
-		session.townMu.Lock()
-	} else if !session.townMu.TryLock() {
-		return nil // preserve optional cross-session projection lock ordering
+	// Send the roster before the optional same-channel peer cache sweep. That
+	// sweep prepares party-invite/profile metadata and can require a cold read
+	// per online guildmate. Keeping it ahead of this response made roster open
+	// time track the full priming budget instead of the roster read itself. The
+	// current native row path materializes a missing auxiliary actor from the
+	// op140 name/identity/level fields before opening its menu. Wedding roster
+	// priming remains above because its invitation list consumes the link first.
+	writeRoster := func() (bool, error) {
+		// EXIT and these roster frames share the scene fence, just like NOTI127.
+		if source == "client" {
+			session.townMu.Lock()
+		} else if !session.townMu.TryLock() {
+			return false, nil // preserve optional cross-session projection lock ordering
+		}
+		defer session.townMu.Unlock()
+		if session.channelExitAcknowledged || !s.boundGameSessionCharacterCurrent(bound) {
+			return false, nil
+		}
+		writeStart := s.performanceStart()
+		var writeErr error
+		written := 0
+		for _, chunk := range chunks {
+			if writeErr = s.sendGameUpperSuccess(session, chunk.opcode, chunk.body); writeErr != nil {
+				break
+			}
+			written++
+		}
+		s.performanceEnd(perfGuildRosterWrite, writeStart, writeErr)
+		if !writeStart.IsZero() && writeTime != nil {
+			*writeTime = time.Since(writeStart)
+		}
+		return written > 0, writeErr
 	}
-	defer session.townMu.Unlock()
-	if session.channelExitAcknowledged || !s.boundGameSessionCharacterCurrent(bound) {
-		return nil
+	rosterWritten, writeErr := writeRoster()
+	if writeErr != nil || !rosterWritten {
+		return writeErr
 	}
-	writeStart := s.performanceStart()
-	var err error
-	for _, chunk := range chunks {
-		if err = s.sendGameUpperSuccess(session, chunk.opcode, chunk.body); err != nil {
-			break
+	if shouldPrime {
+		// Resume after the roster write while charging only prior priming work,
+		// not the roster transport, against the one shared priming allowance.
+		if guildSameChannelPrimeMaxDuration > 0 && weddingPrimeSpent >= guildSameChannelPrimeMaxDuration {
+			s.markSameChannelGuildPrimeIncomplete(bound, g)
+		} else {
+			primeStarted := time.Now().Add(-weddingPrimeSpent)
+			primeCtx, primeCancel, primeAllowed := newGuildRosterPrimeContext(ctx, primeStarted, guildSameChannelPrimeMaxDuration, guildSameChannelPrimeMinCtxHeadway)
+			defer primeCancel()
+			if primeAllowed && primeCtx.Err() == nil {
+				s.primeCurrentSameChannelGuildPartyPeersWithBudget(primeCtx, primeWriteCtx, bound, g)
+			} else {
+				s.markSameChannelGuildPrimeIncomplete(bound, g)
+			}
 		}
 	}
-	s.performanceEnd(perfGuildRosterWrite, writeStart, err)
-	if !writeStart.IsZero() {
-		*writeTime = time.Since(writeStart)
-	}
-	return err
+	return writeErr
 }
 
 func (s *Service) broadcastCurrentGuildMembers(g *dnfguild.Guild, skip uint16) {
@@ -378,16 +489,17 @@ func (s *Service) broadcastCurrentGuildMembers(g *dnfguild.Guild, skip uint16) {
 		if !ok || s.accountIDForSession(peer.session) != m.AccountID {
 			continue
 		}
-		peer.session.guild.mu.Lock()
-		requested := peer.session.guild.memberListRequested
-		peer.session.guild.mu.Unlock()
-		if !requested {
+		if !s.isCurrentGuildMemberListActive(peer.session) {
 			continue
 		}
-		// 优先投递到接收方自己的事件循环并复用共享读缓存，避免慢连接阻塞发起方事件循环；
-		// 通过独立 membership 令牌保留队列满重试恢复、membership 来源与非合并/不因副本跳过语义。
+		// 优先投递到接收方事件循环并复用共享读缓存，避免慢连接阻塞发起方，
+		// 同时纳入 250ms 防抖合并与副本战斗期延迟。
 		if peer.session.events != nil && peer.session.events.loop != nil {
 			s.requestCurrentGuildMembershipRefresh(peer, shared)
+			continue
+		}
+		if sessionInDungeon(peer.session) {
+			s.guildRosterCounter(guildRefreshDeferred, 1)
 			continue
 		}
 		if err := s.handleCurrentGuildMemberListObservedShared(peer.session, uint16(dnfenum.CmdPacketGuildAllMemberList), "membership", shared); err != nil {

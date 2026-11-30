@@ -81,7 +81,8 @@ func (s *Service) sendSelectedCurrentRentalInventoryItemUpdate(
 }
 
 func (s *Service) currentRentalSelectedCharacter(ctx context.Context, session *gameSession) (dnfrepo.Group, string, dnfrepo.CharacterRecord, error) {
-	repositories, ok := s.repositoryGroup()
+	ctx = s.withPartyLoadingSnapshot(ctx, session)
+	repositories, ok := s.repositoryGroupFor(ctx)
 	if !ok || repositories.RentalAssets == nil {
 		return dnfrepo.Group{}, "", dnfrepo.CharacterRecord{}, dnfrepo.ErrRentalAssetTransactionUnavailable
 	}
@@ -154,7 +155,7 @@ func (s *Service) sendSelectedCurrentRentalPointStateResult(session *gameSession
 		s.logGameEvent(session, "game-upper-current-rental-state-deferred", "source", source, "reason", err)
 		return false, nil
 	}
-	account, found, err := repositories.Account.Load(ctx, s.accountIDForSession(session))
+	account, found, err := loadReadOnlyAccountMetadata(ctx, repositories.Account, s.accountIDForSession(session), "rental_lucky_stars")
 	if err != nil || !found {
 		s.logGameEvent(session, "game-upper-current-rental-state-deferred", "source", source, "character_id", characterID, "reason", errCurrentRentalStateMissing)
 		return false, nil

@@ -50,7 +50,58 @@ func (s *mysqlBuffInventoryStore) Load(ctx context.Context, characterID string) 
 		return repository.InventoryRecord{}, false, err
 	}
 	record.UpdatedAt = scanTime(updatedAt)
-	return repository.CloneInventory(record), true, nil
+	if s.trackSlotChanges {
+		snapshot := repository.CloneInventory(record)
+		s.loadedSnapshot = &snapshot
+	}
+	return record, true, nil
+}
+
+// LoadInventorySlots reads only the character's slots collection inside the
+// buff-owned snapshot transaction, skipping warehouse items and extras.
+// Because Warehouse is not read, it intentionally never seeds loadedSnapshot.
+func (s *mysqlBuffInventoryStore) LoadInventorySlots(ctx context.Context, characterID string) (repository.InventoryRecord, bool, error) {
+	if !s.router.lockReads && !s.router.consistentRead {
+		return repository.InventoryRecord{}, false, repository.ErrBuffOwnedSnapshotUnavailable
+	}
+	table, err := s.router.readTable(mysqlBagTable, characterID)
+	if err != nil {
+		return repository.InventoryRecord{}, false, err
+	}
+	itemsTable, err := s.router.readTable(mysqlInventoryItemsTable, characterID)
+	if err != nil {
+		return repository.InventoryRecord{}, false, err
+	}
+	extraTable, err := s.router.readTable(mysqlInventoryExtraTable, characterID)
+	if err != nil {
+		return repository.InventoryRecord{}, false, err
+	}
+	query := s.router.selectQuery("SELECT character_id, updated_at FROM " + table + " WHERE character_id = ?")
+	var record repository.InventoryRecord
+	var updatedAt sql.NullTime
+	err = s.router.db.QueryRowContext(ctx, query, characterID).Scan(
+		&record.CharacterID,
+		&updatedAt,
+	)
+	if err != nil {
+		ok, scanErr := scanErr(err)
+		return repository.InventoryRecord{}, ok, scanErr
+	}
+	record.Slots, err = loadBuffLockedItemStackCollection(
+		ctx, s.router.db, itemsTable, extraTable, "character_id", characterID, "slots", true, s.router.lockReads,
+	)
+	if err != nil {
+		return repository.InventoryRecord{}, false, err
+	}
+	record.UpdatedAt = scanTime(updatedAt)
+	return record, true, nil
+}
+
+func (r *rentalScopedInventoryRepository) LoadInventorySlots(ctx context.Context, characterID string) (repository.InventoryRecord, bool, error) {
+	if err := repository.TransactionKeyError(ctx, r.characterID, characterID); err != nil {
+		return repository.InventoryRecord{}, false, err
+	}
+	return repository.LoadInventorySlots(ctx, r.base, characterID)
 }
 
 func loadBuffLockedItemStackCollection(
@@ -75,21 +126,27 @@ func loadBuffLockedItemStackCollection(
 		return nil, err
 	}
 	var values map[string]repository.ItemStack
-	for rows.Next() {
+	{
 		var key string
 		var stack repository.ItemStack
 		var expireAt sql.NullTime
 		var rawEntry []byte
-		if err := rows.Scan(&key, &stack.ItemID, &stack.Count, &stack.Bind, &expireAt, &rawEntry); err != nil {
-			rows.Close()
-			return nil, err
+		dest := []any{&key, &stack.ItemID, &stack.Count, &stack.Bind, &expireAt, &rawEntry}
+		for rows.Next() {
+			stack = repository.ItemStack{}
+			expireAt = sql.NullTime{}
+			rawEntry = nil
+			if err := rows.Scan(dest...); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			stack.ExpireAt = scanTime(expireAt)
+			stack.RawEntry = append([]byte(nil), rawEntry...)
+			if values == nil {
+				values = make(map[string]repository.ItemStack)
+			}
+			values[key] = stack
 		}
-		stack.ExpireAt = scanTime(expireAt)
-		stack.RawEntry = append([]byte(nil), rawEntry...)
-		if values == nil {
-			values = make(map[string]repository.ItemStack)
-		}
-		values[key] = stack
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -110,21 +167,24 @@ func loadBuffLockedItemStackCollection(
 	if err != nil {
 		return nil, err
 	}
-	for extras.Next() {
+	{
 		var entryKey, extraKey, extraValue string
-		if err := extras.Scan(&entryKey, &extraKey, &extraValue); err != nil {
-			extras.Close()
-			return nil, err
+		dest := []any{&entryKey, &extraKey, &extraValue}
+		for extras.Next() {
+			if err := extras.Scan(dest...); err != nil {
+				extras.Close()
+				return nil, err
+			}
+			stack, ok := values[entryKey]
+			if !ok {
+				continue
+			}
+			if stack.Extra == nil {
+				stack.Extra = make(map[string]string)
+			}
+			stack.Extra[extraKey] = extraValue
+			values[entryKey] = stack
 		}
-		stack, ok := values[entryKey]
-		if !ok {
-			continue
-		}
-		if stack.Extra == nil {
-			stack.Extra = make(map[string]string)
-		}
-		stack.Extra[extraKey] = extraValue
-		values[entryKey] = stack
 	}
 	if err := extras.Err(); err != nil {
 		extras.Close()

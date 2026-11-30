@@ -47,15 +47,20 @@ func (s *Service) loadCurrentSelectedActorMode0AppearanceSummary(
 
 	// PR #239: append name tag card row when active.
 	if repos.Character != nil {
-		if character, charFound, charErr := repos.Character.Load(ctx, characterID); charErr == nil && charFound && character.Stats != nil {
-			applyCurrentCloneTitleAppearance(rows, character.Stats["clone_title_item_id"])
-			nameTagItemID := character.Stats["name_tag_item_id"]
-			nameTagExpire := character.Stats["name_tag_expire_time"]
+		if stats, charFound, charErr := dnfrepo.LoadCharacterAppearanceStats(ctx, repos.Character, characterID); charErr == nil && charFound && stats != nil {
+			applyCurrentCloneTitleAppearance(rows, stats["clone_title_item_id"])
+			nameTagItemID := stats["name_tag_item_id"]
+			nameTagExpire := stats["name_tag_expire_time"]
 			if nameTagItemID > 0 && (nameTagExpire == 0 || nameTagExpire > currentNameTagExpireNow()) {
 				rows = append(rows, dnfrepo.CharacterRosterEquipSummary{
 					Slot:         currentNameTagAppearanceSlot,
 					ItemIDOrIcon: nameTagItemID,
 				})
+			}
+		}
+		if s.options.currentClientVersion == "official-24.9" {
+			if weaponSkinCharacter, weaponSkinFound, weaponSkinErr := dnfrepo.LoadCharacterWeaponSkinState(ctx, repos.Character, characterID); weaponSkinErr == nil && weaponSkinFound {
+				s.applyWeaponSkinDemoSceneAppearance(rows, weaponSkinCharacter)
 			}
 		}
 	}
@@ -97,7 +102,7 @@ func (s *Service) loadCurrentSelectedActorNameTagState(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	record, found, err := repos.Equipment.Load(ctx, strconv.FormatUint(uint64(charID), 10))
+	record, found, err := dnfrepo.LoadEquipmentEntryKeys(ctx, repos.Equipment, strconv.FormatUint(uint64(charID), 10), "30")
 	if err != nil || !found {
 		return 0, 0, false, err
 	}

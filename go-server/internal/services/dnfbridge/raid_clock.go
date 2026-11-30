@@ -143,22 +143,35 @@ func (s *Service) advanceCurrentRaidClocks(now time.Time) ([]runtimeRaidState, [
 			continue
 		}
 		if b.FiendWar != nil {
-			next := b.FiendWar.Clone()
+			previous := b.FiendWar
+			changed := false
+			if previous.TickDue(now) {
+				next := previous.Clone()
 			if err := next.Tick(now); err != nil {
 				errors = append(errors, err)
 				continue
 			}
 			b.FiendWar = next
-			syncCurrentFiendWarDungeons(b)
-			b.ProgressVersion++
-			if next.Failed {
-				b.FiendWarEndedAt = now
-				b.TimedOut = true
-				if err := s.freezeCurrentRaidFailureRefundLocked(*state, now); err != nil {
-					errors = append(errors, fmt.Errorf("fiendwar failure refund entitlement: %w", err))
-				}
+				changed = !previous.SameProjection(next)
 			}
-			states = append(states, cloneRuntimeRaidState(*state))
+			// Moves, retreats and confirmed returns can change the board
+			// between ticks. Publish their existing revision once even when
+			// the timer reducer itself had nothing to do.
+			if changed || b.FiendWar.Failed {
+				b.ProgressVersion++
+			} else if b.fiendWarClockVersion == b.ProgressVersion {
+				continue
+			}
+			b.fiendWarClockVersion = b.ProgressVersion
+			syncCurrentFiendWarDungeons(b)
+			if b.FiendWar.Failed {
+					b.FiendWarEndedAt = now
+					b.TimedOut = true
+					if err := s.freezeCurrentRaidFailureRefundLocked(*state, now); err != nil {
+						errors = append(errors, fmt.Errorf("fiendwar failure refund entitlement: %w", err))
+					}
+				}
+				states = append(states, cloneRuntimeRaidState(*state))
 			continue
 		}
 		if b.Single || b.Anton == nil {

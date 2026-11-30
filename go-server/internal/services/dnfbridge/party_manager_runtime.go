@@ -74,6 +74,7 @@ func (s *Service) publishRuntimePartySnapshot(snapshot party.RuntimePartySnapsho
 			identity.session.lastPublishedPartyLeader = snapshot.Leader
 			identity.session.lastPublishedPartyID = int(snapshot.ID)
 		}
+		s.invalidateTownMode0Character(member.UserID)
 	}
 	return snapshot.StateFor(snapshot.Leader)
 }
@@ -108,6 +109,7 @@ func (s *Service) clearRuntimePartyProjection(userID uint16, generation uint64) 
 		}
 	}
 	s.clearRuntimePartyProjectionForSessions(identity, 0)
+	s.invalidateTownMode0Character(userID)
 }
 
 // clearRuntimePartyProjectionForSnapshot is the one-member counterpart used
@@ -124,6 +126,7 @@ func (s *Service) clearRuntimePartyProjectionForSnapshot(userID uint16, snapshot
 		return
 	}
 	s.clearRuntimePartyProjectionForSessions(identity, snapshotID)
+	s.invalidateTownMode0Character(userID)
 }
 
 // clearRuntimePartyProjectionForSessions clears the directory owner and every
@@ -367,6 +370,9 @@ func (s *Service) createOrJoinManagedRuntimeParty(joiner, anchor *gameSession) (
 	if manager == nil || !joinerMemberOK || !anchorMemberOK {
 		return alignedcmd.PartyState{}, party.RuntimePartyResult{Reason: "stale_session"}, false
 	}
+	if s.anyStartingRuntimeRaidMember(joinerIdentity.character, anchorIdentity.character) {
+		return alignedcmd.PartyState{}, party.RuntimePartyResult{Reason: "raid_starting"}, false
+	}
 	// SET_PARTY_INFO (op12) is a local client-window operation. It can create
 	// a one-member projection on the invitee before that player accepts an
 	// incoming invite, but it must never steal leadership from the inviter.
@@ -374,8 +380,7 @@ func (s *Service) createOrJoinManagedRuntimeParty(joiner, anchor *gameSession) (
 	// target always joins the target's party, creating that target's lobby when
 	// it does not yet own one. A joiner's old central party is then detached by
 	// RuntimePartyManager.Join as one atomic transition.
-	anchorParty, anchorFound := s.bootstrapManagedRuntimePartyForSession(anchor)
-	var result party.RuntimePartyResult
+	_, anchorFound := s.bootstrapManagedRuntimePartyForSession(anchor)
 	if anchorFound {
 		// Import a pre-central joiner's legacy projection only after the target
 		// is known to own a party. This retains a real old-party survivor
@@ -385,20 +390,28 @@ func (s *Service) createOrJoinManagedRuntimeParty(joiner, anchor *gameSession) (
 			runtimePartyStateSnapshot(joiner).PartyID > 0 {
 			s.bootstrapManagedRuntimePartyForSession(joiner)
 		}
-		result = manager.Join(anchorParty.ID, joinerMember)
-	} else {
-		// EnsureLeader is idempotent for concurrent invite/entry packets. It
-		// never detaches a just-created target lobby as Create would.
-		created := manager.EnsureLeader(anchorMember, runtimePartyStateSnapshot(anchor))
-		if !created.OK {
-			return alignedcmd.PartyState{}, created, false
-		}
-		result = manager.Join(created.Party.ID, joinerMember)
-		if result.PriorLeave == nil && created.PriorLeave != nil {
-			result.PriorLeave = created.PriorLeave
-		}
 	}
-	if !result.OK {
+	anchorCachedState := runtimePartyStateSnapshot(anchor)
+	result, allowed := s.runPartyMutationWithoutStartingRaid(
+		[]uint16{joinerIdentity.character, anchorIdentity.character},
+		func() party.RuntimePartyResult {
+			if liveAnchorParty, liveFound := manager.SnapshotByUser(anchorIdentity.character, anchorIdentity.generation); liveFound {
+				return manager.Join(liveAnchorParty.ID, joinerMember)
+			}
+			// EnsureLeader is idempotent for concurrent invite/entry packets. It
+			// never detaches a just-created target lobby as Create would.
+			created := manager.EnsureLeader(anchorMember, anchorCachedState)
+			if !created.OK {
+				return created
+			}
+			joined := manager.Join(created.Party.ID, joinerMember)
+			if joined.PriorLeave == nil && created.PriorLeave != nil {
+				joined.PriorLeave = created.PriorLeave
+			}
+			return joined
+		},
+	)
+	if !allowed || !result.OK {
 		return alignedcmd.PartyState{}, result, false
 	}
 	if err := s.reconcileManagedPriorPartyLeave(result.PriorLeave, joinerIdentity.character); err != nil {
@@ -568,11 +581,28 @@ func (s *Service) leaveManagedRuntimeParty(identity boundGameSessionCharacter, s
 	if manager == nil {
 		return alignedcmd.PartyState{}, party.RuntimePartyResult{Reason: "party_manager_unavailable"}, false
 	}
+	if !strings.HasPrefix(source, "detach:") && s.anyStartingRuntimeRaidMember(identity.character) {
+		return alignedcmd.PartyState{}, party.RuntimePartyResult{Reason: "raid_starting"}, false
+	}
 	if _, found := manager.SnapshotByUser(identity.character, identity.generation); !found {
 		s.bootstrapManagedRuntimePartyForSession(identity.session)
 	}
 	before, _ := manager.SnapshotByUser(identity.character, 0)
-	result := manager.Leave(identity.character, identity.generation)
+	var result party.RuntimePartyResult
+	if strings.HasPrefix(source, "detach:") {
+		result = manager.Leave(identity.character, identity.generation)
+	} else {
+		var allowed bool
+		result, allowed = s.runPartyMutationWithoutStartingRaid(
+			[]uint16{identity.character},
+			func() party.RuntimePartyResult {
+				return manager.Leave(identity.character, identity.generation)
+			},
+		)
+		if !allowed {
+			return alignedcmd.PartyState{}, result, false
+		}
+	}
 	if !result.OK {
 		return alignedcmd.PartyState{}, result, false
 	}
@@ -706,6 +736,10 @@ func (s *Service) publishAllManagedRuntimeParties() {
 }
 
 func (s *Service) sendManagedRuntimePartySnapshots(state alignedcmd.PartyState) error {
+	return s.sendManagedRuntimePartySnapshotsForInitiator(nil, state)
+}
+
+func (s *Service) sendManagedRuntimePartySnapshotsForInitiator(initiator *gameSession, state alignedcmd.PartyState) error {
 	if state.PartyID <= 0 || state.PartyID >= int(^uint16(0)) {
 		return nil
 	}
@@ -714,13 +748,51 @@ func (s *Service) sendManagedRuntimePartySnapshots(state alignedcmd.PartyState) 
 	if !found {
 		return fmt.Errorf("runtime party %d is no longer current", state.PartyID)
 	}
+	// The caller's state may have been observed before a concurrent join. Prime
+	// every receiver from this exact manager snapshot so the roster fan-out
+	// cannot introduce a member whose town actor was never created.
+	state = snapshot.StateFor(snapshot.Leader)
+	s.prepareTownPartyActorsBeforeSnapshot(state, "managed_runtime_party_snapshot")
+	var initiatorErr error
+	type memberTarget struct {
+		userID  uint16
+		session *gameSession
+		state   alignedcmd.PartyState
+	}
+	targets := make([]memberTarget, 0, len(snapshot.Members))
 	for _, member := range snapshot.Members {
 		identity, online := s.onlineGameSessionCharacterSnapshot(member.UserID)
 		if !online || identity.generation != member.SessionGeneration {
 			continue
 		}
-		if err := s.sendRuntimePartySnapshot(identity.session, snapshot.StateFor(member.UserID)); err != nil {
-			return err
+		targets = append(targets, memberTarget{
+			userID:  member.UserID,
+			session: identity.session,
+			state:   snapshot.StateFor(member.UserID),
+		})
+	}
+	// Deliver op11/op9/op153 to every party member back-to-back BEFORE
+	// broadcasting town bystander projections. Running synchronous bystander
+	// display-only upgrades between member 0 and members 1..3 stalls later
+	// members by 250ms-2081ms while member 0 is already probing the relay.
+	peerEndpointsAfterRoster := s.partyPeerEndpointsAfterRoster()
+	delivered := make([]memberTarget, 0, len(targets))
+	for _, target := range targets {
+		sent, err := s.sendRuntimePartySnapshotLocalTracked(target.session, target.state, true, peerEndpointsAfterRoster)
+		if err != nil {
+			if initiator != nil && target.session == initiator {
+				initiatorErr = err
+				continue
+			}
+			s.logGameEvent(target.session, "game-party-snapshot-peer-failed",
+				"party_id", snapshot.ID,
+				"receiver_char_id", target.userID,
+				"leader_char_id", snapshot.Leader,
+				"error", err)
+			continue
+		}
+		if sent {
+			delivered = append(delivered, target)
 		}
 	}
 	// 上面这一轮（op153/op11/op9）里 op9 只描述"收包人自己"；队友那条记录在城镇靠
@@ -729,7 +801,23 @@ func (s *Service) sendManagedRuntimePartySnapshots(state alignedcmd.PartyState) 
 	// 这里对同一场副本里的成员再补一轮完整队伍帧（op153 + 每人一条 op9）。
 	s.sendDungeonPartyFrameRoster(state, "runtime_party_snapshot_dungeon_roster")
 	s.sendCurrentPartyCrossSceneProfiles(snapshot)
-	return nil
+	areaPeerSource := s.partyFormationOrder().areaPeerSource()
+	for _, target := range delivered {
+		if err := s.broadcastCurrentPartyActorProjection(target.session, target.state, areaPeerSource); err != nil {
+			if initiator != nil && target.session == initiator {
+				if initiatorErr == nil {
+					initiatorErr = err
+				}
+				continue
+			}
+			s.logGameEvent(target.session, "game-party-snapshot-peer-failed",
+				"party_id", snapshot.ID,
+				"receiver_char_id", target.userID,
+				"leader_char_id", snapshot.Leader,
+				"error", err)
+		}
+	}
+	return initiatorErr
 }
 
 // sendChangeHostRuntimePartySnapshots publishes the committed host projection
@@ -746,27 +834,52 @@ func (s *Service) sendChangeHostRuntimePartySnapshots(state alignedcmd.PartyStat
 	if !found {
 		return fmt.Errorf("runtime party %d is no longer current", state.PartyID)
 	}
-	var publicationErrors []error
+	type changeHostTarget struct {
+		userID  uint16
+		session *gameSession
+		state   alignedcmd.PartyState
+	}
+	targets := make([]changeHostTarget, 0, len(snapshot.Members))
 	for _, member := range snapshot.Members {
 		identity, online := s.onlineGameSessionCharacterSnapshot(member.UserID)
 		if !online || identity.generation != member.SessionGeneration {
 			continue
 		}
-		if err := s.sendRuntimePartyRosterRefresh(
-			identity.session,
-			snapshot.StateFor(member.UserID),
-			"managed_runtime_party_change_host_roster",
-		); err != nil {
-			s.logGameEvent(identity.session, "game-party-change-host-publication-error",
+		targets = append(targets, changeHostTarget{
+			userID:  member.UserID,
+			session: identity.session,
+			state:   snapshot.StateFor(member.UserID),
+		})
+	}
+	var publicationErrors []error
+	delivered := make([]changeHostTarget, 0, len(targets))
+	for _, target := range targets {
+		sent, err := s.sendRuntimePartySnapshotLocalTracked(target.session, target.state, false, partyPeerEndpointsAfterRosterOff)
+		if err != nil {
+			s.logGameEvent(target.session, "game-party-change-host-publication-error",
 				"party_id", snapshot.ID,
-				"receiver_char_id", member.UserID,
+				"receiver_char_id", target.userID,
 				"leader_char_id", snapshot.Leader,
 				"error", err.Error())
-			publicationErrors = append(publicationErrors, fmt.Errorf("member %d: %w", member.UserID, err))
+			publicationErrors = append(publicationErrors, fmt.Errorf("member %d: %w", target.userID, err))
+			continue
+		}
+		if sent {
+			delivered = append(delivered, target)
 		}
 	}
 	// Dungeon members have no town-area table. Keep the existing complete
 	// dungeon projection (op153 followed by every member's op9 record).
 	s.sendDungeonPartyFrameRoster(state, "managed_runtime_party_change_host_dungeon_roster")
+	for _, target := range delivered {
+		if err := s.broadcastCurrentPartyActorProjection(target.session, target.state, "managed_runtime_party_change_host_roster"); err != nil {
+			s.logGameEvent(target.session, "game-party-change-host-publication-error",
+				"party_id", snapshot.ID,
+				"receiver_char_id", target.userID,
+				"leader_char_id", snapshot.Leader,
+				"error", err.Error())
+			publicationErrors = append(publicationErrors, fmt.Errorf("member %d: %w", target.userID, err))
+		}
+	}
 	return errors.Join(publicationErrors...)
 }

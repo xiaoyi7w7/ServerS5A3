@@ -79,7 +79,9 @@ func (s *mysqlAccountStore) Load(ctx context.Context, accountID string) (reposit
 		snapshot := repository.CloneAccount(record)
 		s.loadedSnapshot = &snapshot
 	}
-	return repository.CloneAccount(record), true, nil
+	// The tracked metadata before-image owns its clone. The record itself was
+	// allocated by this Load and can be returned without another deep copy.
+	return record, true, nil
 }
 
 // Save 保存完整 DNF 账号记录到 MySQL。
@@ -415,31 +417,31 @@ func (s *mysqlAccountStore) ListAccounts(ctx context.Context, search string, lim
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
+		{
 			var record repository.AccountRecord
 			var representName sql.NullString
 			var createdAt, updatedAt sql.NullTime
-			if err := rows.Scan(
-				&record.AccountID,
-				&record.State,
-				&record.HonorExp,
-				&representName,
-				&createdAt,
-				&updatedAt,
-			); err != nil {
-				_ = rows.Close()
-				return nil, err
+			dest := []any{&record.AccountID, &record.State, &record.HonorExp, &representName, &createdAt, &updatedAt}
+			for rows.Next() {
+				record = repository.AccountRecord{}
+				representName = sql.NullString{}
+				createdAt = sql.NullTime{}
+				updatedAt = sql.NullTime{}
+				if err := rows.Scan(dest...); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				if _, duplicate := seen[record.AccountID]; duplicate {
+					continue
+				}
+				seen[record.AccountID] = struct{}{}
+				if representName.Valid {
+					record.RepresentAccountName = strings.TrimSpace(representName.String)
+				}
+				record.CreatedAt = scanTime(createdAt)
+				record.UpdatedAt = scanTime(updatedAt)
+				records = append(records, record)
 			}
-			if _, duplicate := seen[record.AccountID]; duplicate {
-				continue
-			}
-			seen[record.AccountID] = struct{}{}
-			if representName.Valid {
-				record.RepresentAccountName = strings.TrimSpace(representName.String)
-			}
-			record.CreatedAt = scanTime(createdAt)
-			record.UpdatedAt = scanTime(updatedAt)
-			records = append(records, record)
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()

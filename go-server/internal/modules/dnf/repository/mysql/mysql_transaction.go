@@ -408,12 +408,15 @@ func (u *mysqlCharacterTradeUnitOfWork) withinCharacterInventoryGroup(ctx contex
 	// Each allowed owner gets its own complete before-image on this same SQL
 	// transaction. Loading the second trader must not replace the first one's
 	// baseline, nor the escrow's baseline in auction operations.
+	characters.byOwner = make(map[string]repository.CharacterRepository, len(ids))
 	inventories.byOwner = make(map[string]repository.InventoryRepository, len(ids))
 	for _, id := range ids {
+		characters.byOwner[id] = &mysqlCharStore{mysqlStoreBase: mysqlStoreBase{router: txRouter}, trackStatChanges: true}
 		inventories.byOwner[id] = &mysqlBagStore{mysqlStoreBase: mysqlStoreBase{router: txRouter}, trackSlotChanges: true}
 	}
 	var warehouse repository.AccountInventoryRepository
 	if warehouseOwner != "" {
+		txGroup.AccountInventory.(*mysqlAccountInventoryStore).trackSlotChanges = true
 		warehouse = &characterSettlementAccountInventoryRepository{characterID: warehouseOwner, characters: characters, accounts: txGroup.AccountInventory}
 	}
 	if err := apply(characters, inventories, warehouse); err != nil {
@@ -429,6 +432,14 @@ type characterTradeScopedCharacterRepository struct {
 	activity repository.ActivityRepository
 	allowed  map[string]struct{}
 	base     repository.CharacterRepository
+	byOwner  map[string]repository.CharacterRepository
+}
+
+func (r *characterTradeScopedCharacterRepository) ownerStore(id string) repository.CharacterRepository {
+	if store := r.byOwner[strings.TrimSpace(id)]; store != nil {
+		return store
+	}
+	return r.base
 }
 
 func (r *characterTradeScopedCharacterRepository) Load(ctx context.Context, characterID string) (repository.CharacterRecord, bool, error) {
@@ -436,14 +447,23 @@ func (r *characterTradeScopedCharacterRepository) Load(ctx context.Context, char
 	if _, allowed := r.allowed[characterID]; !allowed {
 		return repository.CharacterRecord{}, false, repository.ErrCharacterTradeTransactionUnavailable
 	}
-	return r.base.Load(ctx, characterID)
+	return r.ownerStore(characterID).Load(ctx, characterID)
 }
 
 func (r *characterTradeScopedCharacterRepository) Save(ctx context.Context, record repository.CharacterRecord) error {
-	if _, allowed := r.allowed[strings.TrimSpace(record.CharacterID)]; !allowed {
+	id := strings.TrimSpace(record.CharacterID)
+	if _, allowed := r.allowed[id]; !allowed {
 		return repository.ErrCharacterTradeTransactionUnavailable
 	}
-	return r.base.Save(ctx, record)
+	return r.ownerStore(id).Save(ctx, record)
+}
+
+func (r *characterTradeScopedCharacterRepository) SaveFields(ctx context.Context, record repository.CharacterRecord, fields ...repository.CharacterField) error {
+	id := strings.TrimSpace(record.CharacterID)
+	if _, allowed := r.allowed[id]; !allowed {
+		return repository.ErrCharacterTradeTransactionUnavailable
+	}
+	return repository.SaveCharacterFields(ctx, r.ownerStore(id), record, fields...)
 }
 
 func (r *characterTradeScopedCharacterRepository) ListByAccount(context.Context, string, int) ([]repository.CharacterRecord, error) {
@@ -579,6 +599,8 @@ func (u *mysqlRentalAssetUnitOfWork) WithinRentalAssets(
 	txRouter.lockReads = true
 	txGroup := newMySQLGroupFromRouter(txRouter, false)
 	enableInventoryDeltaTracking(txGroup)
+	txGroup.Account.(*mysqlAccountStore).trackMetadataChanges = true
+	txGroup.Character.(*mysqlCharStore).trackStatChanges = true
 	// 账本按账号键分库；仍然复用本次物理事务，不能沿用角色单库路由。
 	activityRouter := txRouter
 	activityRouter.readDBs = append([]string(nil), u.router.writeDBs...)
@@ -651,6 +673,9 @@ func (u *mysqlCeraShopAssetUnitOfWork) withinCeraShopSkillAssets(ctx context.Con
 	txRouter.lockReads = true
 	txGroup := newMySQLGroupFromRouter(txRouter, false)
 	enableInventoryDeltaTracking(txGroup)
+	txGroup.Account.(*mysqlAccountStore).trackMetadataChanges = true
+	txGroup.Character.(*mysqlCharStore).trackStatChanges = true
+	txGroup.Settings.(*mysqlSettingsStore).cacheLockedReads = true
 	accounts := &rentalScopedAccountRepository{accountID: accountID, base: txGroup.Account}
 	characters := &rentalScopedCharacterRepository{characterID: characterID, base: txGroup.Character}
 	inventories := &rentalScopedInventoryRepository{characterID: characterID, base: txGroup.Inventory}
@@ -819,8 +844,11 @@ func (db sqlTransactionDB) ExecContext(ctx context.Context, q string, args ...an
 	if timing != nil {
 		timing.Record(repository.TransactionWrite, time.Since(timedStart), 1)
 	}
-	db.observation.finish(1, sqlObserveExec, start, 0, err)
-	db.observation.finishFamily(sqlObserveExec, start, 0, []sqlFamilyObservation{sqlFamily(q)})
+	if db.observation != nil {
+		d := time.Since(start)
+		db.observation.finishWithDuration(1, sqlObserveExec, d, 0, err)
+		db.observation.finishFamily(sqlObserveExec, d, 0, sqlFamily(q))
+	}
 	return result, err
 }
 func (db sqlTransactionDB) QueryContext(ctx context.Context, q string, args ...any) (SQLRows, error) {

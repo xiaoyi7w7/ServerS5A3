@@ -141,10 +141,14 @@ func currentCleanupExpiredNameTagCard(character *dnfrepo.CharacterRecord) bool {
 	return true
 }
 
+var currentNameTagExpireNowFn = func() int64 {
+	return time.Now().UTC().Unix()
+}
+
 // currentNameTagExpireNow returns the current UTC unix timestamp for name tag
 // expiry comparisons.
 func currentNameTagExpireNow() int64 {
-	return time.Now().UTC().Unix()
+	return currentNameTagExpireNowFn()
 }
 
 // currentIsNameTagItem checks whether the given item template ID is a name tag
@@ -208,7 +212,7 @@ func (s *Service) currentSendNameTagEquipmentSlotRefresh(ctx context.Context, se
 	if !ok || repositories.Equipment == nil {
 		return nil
 	}
-	equipment, found, err := repositories.Equipment.Load(ctx, strconv.Itoa(int(session.selectedCharacterID)))
+	equipment, found, err := dnfrepo.LoadEquipmentEntryKeys(ctx, repositories.Equipment, strconv.Itoa(int(session.selectedCharacterID)), "30")
 	if err != nil || !found {
 		return err
 	}

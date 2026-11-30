@@ -244,10 +244,11 @@ func (s *Service) produceCurrentDungeonSettlementPlanWithResourcesLocked(
 			currentDungeonClearRewardBaseClearExperienceIndex: saturatingCurrentDungeonUint32Add(gain, marbleBonus),
 			currentDungeonClearRewardBaseScoreBonusIndex:      scoreBonus,
 		},
-		Bonus:     bonusPresentation,
-		Score:     currentDungeonSettlementScore(runtime),
-		Drops:     drops,
-		CardSlots: cardSlots,
+		Bonus:                   bonusPresentation,
+		Score:                   currentDungeonSettlementScore(runtime),
+		Drops:                   drops,
+		PickupsAlreadyProjected: true,
+		CardSlots:               cardSlots,
 		Tail: currentDungeonClearRewardTail{
 			PaidCardDoubleEvent: false,
 			MonsterTotalExp:     saturatingCurrentDungeonUint32Add(runtime.settlementMonsterExperienceTotal, runtime.settlementMonsterAttendanceMarbleBonus),
@@ -560,7 +561,7 @@ func (s *Service) currentBlackDiamondBonusExp(ctx context.Context, accountID str
 	if !ok || repositories.Account == nil {
 		return 0
 	}
-	account, found, err := repositories.Account.Load(ctx, strings.TrimSpace(accountID))
+	account, found, err := loadReadOnlyAccountMetadata(ctx, repositories.Account, strings.TrimSpace(accountID), premium.MetadataKey(currentDungeonBlackDiamondPremiumType))
 	if err != nil || !found {
 		return 0
 	}
@@ -734,14 +735,14 @@ func (s *Service) commitCurrentDungeonSettlementWithPotion(
 	fatigueSpent := runtime.fatigueSpent
 	var capsule *wedding.CapsuleRules
 	if s.options.currentClientVersion == "official-24.9" && currentDungeonIsRecommendedClear(runtime) {
-		c, found, e := repositories.Character.Load(ctx, fmt.Sprint(session.selectedCharacterID))
+		snap, found, e := dnfrepo.LoadCharacterWedding(ctx, repositories.Character, fmt.Sprint(session.selectedCharacterID))
 		if e != nil {
 			return currentDungeonSettlementCommitResult{}, e
 		}
-		if !found || c.AccountID != s.accountIDForSession(session) {
+		if !found || snap.AccountID != s.accountIDForSession(session) {
 			return currentDungeonSettlementCommitResult{}, wedding.ErrOwnership
 		}
-		state, e := wedding.Read(c)
+		state, e := wedding.Read(dnfrepo.CharacterRecord{CharacterID: snap.CharacterID, AccountID: snap.AccountID, Stats: snap.Stats})
 		if e != nil {
 			return currentDungeonSettlementCommitResult{}, e
 		}

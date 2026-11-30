@@ -3,6 +3,7 @@ package dnfbridge
 import (
 	"context"
 	"longheng.io/server/internal/modules/dnf/raid"
+	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 	"strconv"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ func (s *Service) noteCurrentRaidDisconnect(identity boundGameSessionCharacter) 
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), currentRepositorySnapshotTimeout)
-	owner, found, err := g.Character.Load(ctx, strconv.Itoa(int(identity.character)))
+	owner, found, err := dnfrepo.LoadCharacterIdentity(ctx, g.Character, strconv.Itoa(int(identity.character)))
 	cancel()
 	if err != nil || !found || owner.CharacterID != strconv.Itoa(int(identity.character)) || owner.AccountID != account {
 		return
@@ -200,6 +201,9 @@ func (s *Service) expireCurrentRaidDisconnectSeats(now time.Time) {
 		state := s.raids[seat.RaidKey]
 		if state == nil || state != seat.Raid || runtimeRaidMemberIndex(*state, id) < 0 {
 			delete(s.currentRaidDisconnects, id)
+			continue
+		}
+		if state.Starting {
 			continue
 		}
 		if state.Battle != nil && seat.InstanceID != "" && state.Battle.InstanceID != seat.InstanceID {
