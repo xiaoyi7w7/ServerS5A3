@@ -250,6 +250,19 @@ func (a *accountAPIServer) ensureSchema(ctx context.Context) error {
 	if _, err := a.db.ExecContext(ctx, statement); err != nil {
 		return fmt.Errorf("create account API table %s: %w", a.table, err)
 	}
+	// 本服补丁（非上游）：注册设备去重。登录器把 MachineGuid 派生值放在 device 字段，
+	// 一台机器只允许注册一个账号，用于"新用户注册赠送"防刷。
+	deviceStatement := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s_register_devices (
+		device CHAR(64) NOT NULL,
+		account VARCHAR(64) NOT NULL,
+		account_id VARCHAR(64) NOT NULL,
+		created_at DATETIME NOT NULL,
+		PRIMARY KEY (device),
+		KEY idx_register_device_account (account_id)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`, a.table)
+	if _, err := a.db.ExecContext(ctx, deviceStatement); err != nil {
+		return fmt.Errorf("create register device table %s_register_devices: %w", a.table, err)
+	}
 	if err := a.ensureAccountSecuritySchema(ctx); err != nil {
 		return err
 	}
@@ -397,6 +410,33 @@ func (a *accountAPIServer) handleRegister(w http.ResponseWriter, r *http.Request
 		return
 	}
 	accountID := fmt.Sprintf("dnf:%d", accountAPIBaseAccountID+rowID)
+	// 本服补丁（非上游）：一设备一账号。device 由登录器用 MachineGuid 派生，
+	// 比 MAC 稳定（MAC 可软改、虚拟机多网卡）；空 device 时跳过校验，兼容旧登录器。
+	if device := strings.TrimSpace(request.Device); device != "" {
+		if len(device) > 64 {
+			writeAccountAPIError(w, http.StatusBadRequest, "设备标识无效")
+			return
+		}
+		var takenAccount string
+		deviceQuery := "SELECT account FROM " + a.table + "_register_devices WHERE device = ?"
+		switch err := tx.QueryRowContext(ctx, deviceQuery, device).Scan(&takenAccount); {
+		case err == nil:
+			writeAccountAPIError(w, http.StatusConflict, "这台机器已经注册过账号了（每个设备限一次）")
+			return
+		case !errors.Is(err, sql.ErrNoRows):
+			writeAccountAPIError(w, http.StatusInternalServerError, "设备校验失败")
+			return
+		}
+		deviceInsert := "INSERT INTO " + a.table + "_register_devices (device, account, account_id, created_at) VALUES (?, ?, ?, ?)"
+		if _, err := tx.ExecContext(ctx, deviceInsert, device, request.Account, accountID, time.Now()); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "duplicate") {
+				writeAccountAPIError(w, http.StatusConflict, "这台机器已经注册过账号了（每个设备限一次）")
+				return
+			}
+			writeAccountAPIError(w, http.StatusInternalServerError, "设备记录失败")
+			return
+		}
+	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO "+a.table+"_registration_sources (account_id, ip) VALUES (?, ?)", accountID, ip); err != nil {
 		writeAccountAPIError(w, http.StatusInternalServerError, "创建账号失败")
 		return
