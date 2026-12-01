@@ -283,13 +283,16 @@ def black_diamond_secret_shop_env(config, compatibility):
 
 
 def run(*args, capture=False):
-    return subprocess.run(list(map(str, args)), check=True, text=True,
+    return subprocess.run(list(map(str, args)), check=True, universal_newlines=True,
                           stdout=subprocess.PIPE if capture else None).stdout
 
 
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(value, encoding="utf-8", newline="\n")
+    # 本服补丁（非上游）：Path.write_text 的 newline 参数要 Python 3.10+，
+    # CentOS 7 自带 3.6 只能用 open()。行为等价。
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(value)
     path.chmod(0o600)
 
 

@@ -1,4 +1,8 @@
 FROM golang:1.26.5-alpine@sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149aabd498d0699ff5fb2 AS build
+# 本服补丁（非上游）：容器内默认走 proxy.golang.org，国内首次构建取模块经常失败。
+# 允许 build-arg 覆盖；不传时用 goproxy.cn 兜底。
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 COPY go-server/go.mod go-server/go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
