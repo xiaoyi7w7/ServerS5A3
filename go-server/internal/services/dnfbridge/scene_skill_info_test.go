@@ -145,14 +145,16 @@ func TestSendCurrentSceneSkillInfoDoesNotReplaceExistingLearnedSkills(t *testing
 }
 
 func TestSendCurrentSceneSkillInfoPersistsInitialLayoutWithAtMostThreeActiveQuickSlots(t *testing.T) {
+	// Job 9 has Dark Knight combo roots and deliberately keeps these skills off
+	// the ordinary quickbar. Exercise a regular job for the three-slot policy.
 	catalog, err := buildSkillCatalogFromSource(context.Background(), initialEquipmentMemSource{
-		"skill/skilllist.lst":    "9 `job9.lst`\n",
-		"skill/job9.lst":         "5 `job9/a.skl`\n8 `job9/b.skl`\n46 `job9/c.skl`\n108 `job9/d.skl`\n174 `job9/passive.skl`\n",
-		"skill/job9/a.skl":       "[skill type]\n`active`\n",
-		"skill/job9/b.skl":       "[skill type]\n`active`\n",
-		"skill/job9/c.skl":       "[skill type]\n`active`\n",
-		"skill/job9/d.skl":       "[skill type]\n`active`\n",
-		"skill/job9/passive.skl": "[skill type]\n`passive`\n",
+		"skill/skilllist.lst":    "1 `job1.lst`\n",
+		"skill/job1.lst":         "5 `job1/a.skl`\n8 `job1/b.skl`\n46 `job1/c.skl`\n108 `job1/d.skl`\n174 `job1/passive.skl`\n",
+		"skill/job1/a.skl":       "[skill type]\n`active`\n",
+		"skill/job1/b.skl":       "[skill type]\n`active`\n",
+		"skill/job1/c.skl":       "[skill type]\n`active`\n",
+		"skill/job1/d.skl":       "[skill type]\n`active`\n",
+		"skill/job1/passive.skl": "[skill type]\n`passive`\n",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -170,12 +172,12 @@ func TestSendCurrentSceneSkillInfoPersistsInitialLayoutWithAtMostThreeActiveQuic
 	}
 	service := &Service{
 		repositoryProvider: func() (dnfrepo.Group, bool) { return repositories, true },
-		initialSkillsByJob: map[byte][]initialSkillEntry{9: entries},
+		initialSkillsByJob: map[byte][]initialSkillEntry{1: entries},
 		initialSPTable:     map[int]int{1: 20},
 		skillCatalog:       catalog,
 	}
 	connection := &bufferConn{}
-	if err := service.sendCurrentSceneSkillInfo(&gameSession{conn: connection}, context.Background(), dnfrepo.CharacterRecord{CharacterID: "99", Job: "9", Level: 1}, "test_initial_layout"); err != nil {
+	if err := service.sendCurrentSceneSkillInfo(&gameSession{conn: connection}, context.Background(), dnfrepo.CharacterRecord{CharacterID: "99", Job: "1", Level: 1}, "test_initial_layout"); err != nil {
 		t.Fatal(err)
 	}
 	packet, rest := splitGameServerUpperPacket(t, connection.write.Bytes())

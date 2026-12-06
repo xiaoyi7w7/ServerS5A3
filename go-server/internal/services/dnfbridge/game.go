@@ -21,15 +21,18 @@ import (
 )
 
 type gameSession struct {
-	blackDiamondCoinQueued     atomic.Bool                   // bounded selected-owner delivery event
-	npcShopDiagnostics         currentNPCShopDiagnosticState // separately locked, bounded per connection
-	accountFriendPresence      accountFriendPresenceKey      // guarded by Service.mu
-	accountFriendPresenceReady bool                          // guarded by Service.mu
-	accountFriendRefreshAt     time.Time                     // selected-character event owner
-	accountFriendPendingBody   []byte                        // immutable last successfully sent projection
-	townMoveMu                 sync.Mutex
-	townMoves                  map[townMoveKey]*townMovePending
-	growthTicketPending        *privateGrowthPending // selected-character event owner only
+	hellPartyRewardDegradedLogged atomic.Bool
+	blackDiamondCoinQueued        atomic.Bool                   // bounded selected-owner delivery event
+	npcShopDiagnostics            currentNPCShopDiagnosticState // separately locked, bounded per connection
+	accountFriendPresence         accountFriendPresenceKey      // guarded by Service.mu
+	accountFriendPresenceReady    bool                          // guarded by Service.mu
+	accountFriendRefreshAt        time.Time                     // selected-character event owner
+	accountFriendPendingBody      []byte                        // immutable last successfully sent projection
+	townMoveMu                    sync.Mutex
+	visualMoveMu                  sync.Mutex
+	visualThrottle                map[townMoveKey]*townThrottleState
+	townMoves                     map[townMoveKey]*townMovePending
+	growthTicketPending           *privateGrowthPending // selected-character event owner only
 	// Invalidates initial peer placement without taking another session dungeon lock under the wire lock.
 	dungeonPlacementEpoch     atomic.Uint64
 	peerResultDiagnosticCount uint8                             // serial event owner; bounded observations per connection
@@ -267,7 +270,14 @@ type gameSession struct {
 	// townSceneGeneration changes on every town-scene reset or return. It
 	// fences a deferred op15 from a later scene even when the same character,
 	// town and area are reused. Protected by townMu.
-	townSceneGeneration uint64
+	townSceneGeneration               uint64
+	visualReconcileMu                 sync.Mutex
+	visualScene, visualCharacter      atomic.Uint64
+	visualChatUntil, visualFocusUntil atomic.Int64
+	visualFocus                       atomic.Uint32
+	visualFriends                     atomic.Pointer[townVisualFriends]
+	visualAccountFriends              atomic.Pointer[townVisualFriends]
+	visualRefreshPending              atomic.Bool
 	// tournamentRewardStateRequested 记录"本会话这一轮锦标赛里，客户端已经发来过体长为 0 的
 	// 457（= 翻牌选奖界面已打开、在等选奖）"。它只在 session.dungeon.mu 下读写，只在
 	// handleCurrentTournamentRewardCommand 的空 body 分支置位。3s 兜底自动选奖（source=timer）
@@ -581,6 +591,8 @@ type townPostTransitionState struct {
 type dungeonSessionState struct {
 	mu              sync.Mutex
 	runtime         *runtimeDungeonState
+	inDungeon       atomic.Bool
+	sceneEpoch      atomic.Uint64
 	runToken        uint64
 	partyRetirement currentDungeonPartyRetirement
 	deathTower      *deathTowerRuntime
@@ -647,8 +659,10 @@ func (s *Service) handleGameConn(ctx context.Context, conn net.Conn) {
 	if pid, found := localTCPConnectionOwnerPID(conn); found {
 		session.clientPID = pid
 		if accountID, registeredAt, registered := s.registeredClientAccountForPID(pid); registered {
+			s.mu.Lock()
 			session.accountID = accountID
 			session.accountFromPID = true
+			s.mu.Unlock()
 			if registeredAt.After(sessionStartedAt) {
 				// 登记晚于连接建立：可能是启动器异步登记，也可能是 PID 复用。
 				// 不禁用（否则本地一键端的正常排序会被误伤），但要留下判读串；

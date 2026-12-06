@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"longheng.io/server/internal/modules/dnf/alignedcmd"
+	"longheng.io/server/internal/modules/dnf/dnfenum"
 	"longheng.io/server/internal/modules/dnf/dungeoncmd"
 	repo "longheng.io/server/internal/modules/dnf/repository"
 	"longheng.io/server/internal/modules/dnf/worldmap"
@@ -112,6 +113,14 @@ func TestPersonalReturnBeforeQueuedLoadingPreparationReleasesSurvivors(t *testin
 			if cycle == nil || !cycle.Released || dispatch == nil {
 				t.Fatal("four actual op37 requests did not reach the shared release")
 			}
+			// Queued callbacks retain their original owner even after retirement
+			// clears the cycle's references. Capture it before dispatch can retire.
+			originalOwners := make(map[uint16]partyDungeonLoadingOwner, len(peers))
+			s.partyDungeonLoadingMu.Lock()
+			for id, owner := range cycle.owners {
+				originalOwners[id] = owner
+			}
+			s.partyDungeonLoadingMu.Unlock()
 			go func() {
 				_ = s.callGameSession(ctx, leaving, "return-loading-gate", func() error {
 					close(started)
@@ -123,7 +132,20 @@ func TestPersonalReturnBeforeQueuedLoadingPreparationReleasesSurvivors(t *testin
 			waitTestSignal(t, started, "returning owner did not block")
 			returned := make(chan error, 1)
 			if err := s.postGameSessionCharacterEvent(leaving, "personal-return-before-loading-prepare", leaving.selectedCharacterID, leaving.characterGeneration, func() error {
+				before := snapshotPartyDungeonLoadingOwner(leaving)
+				partyBefore := runtimePartyStateSnapshot(leaving)
 				if err := s.handleDungeonGiveupGame(leaving, nil); err != nil {
+					returned <- err
+					return err
+				}
+				after := snapshotPartyDungeonLoadingOwner(leaving)
+				partyAfter := runtimePartyStateSnapshot(leaving)
+				if before != after || partyBefore.PartyID != partyAfter.PartyID || len(runtimePartyMembers(partyBefore)) != len(runtimePartyMembers(partyAfter)) {
+					err := fmt.Errorf("stale op42 changed initial loading owner or party")
+					returned <- err
+					return err
+				}
+				if err := s.handleOnlineLeaveParty(leaving, uint16(dnfenum.CmdPacketLeaveParty)); err != nil {
 					returned <- err
 					return err
 				}
@@ -293,7 +315,7 @@ func TestPersonalReturnBeforeQueuedLoadingPreparationReleasesSurvivors(t *testin
 			for _, p := range peers {
 				conn := p.conn.(*partyDungeonSyncConn)
 				before := len(conn.frames())
-				old := cycle.owners[p.selectedCharacterID]
+				old := originalOwners[p.selectedCharacterID]
 				s.releasePartyDungeonLoadingMemberPhase(partyID, cycle, p.selectedCharacterID, old, true, "late-old-room-callback", 1)
 				if len(conn.frames()) != before {
 					t.Fatal("old room callback wrote after next room activation")
@@ -309,7 +331,7 @@ func TestPreparedDungeonPlacementContractsOnlyToOriginalMembers(t *testing.T) {
 			f := newLeaderExitFixture(t)
 			s := f.service
 			s.options.currentClientVersion = "official-24.9"
-			plan := &partyLoadingPreparation{owner: snapshotPartyDungeonLoadingOwner(f.leader)}
+			plan := &partyLoadingPreparation{owner: s.capturePartyDungeonLoadingOwner(f.leader)}
 			f.leader.partyLoadingPrepared = plan
 			scene, _ := f.leaderRuntime.Session.Scene()
 			err := s.sendInitialDungeonActorPlacements(f.leader, f.leaderRuntime, scene, "prepared-placement-guard")

@@ -80,6 +80,8 @@ RAID_SHOP_CLIENTS = frozenset((
     "fb2db71ee7cb4956e91891eea9731a2999cbb3694e681801e139239833458927",
     "21a9ed0b0c86e8e3a95f7b6c84270025c91219d3df3e9143bdd6629264c9166e",
     "19233532acda5b6cea91e70662157a34dac769f6a5755222fe04fbd8cd41019f",
+    "1b457d1e7e77a844279529adf25158eb236caaaf924a08b560e3076e48f3b400",  # V218 Pack A
+    "670f9d2309e7fff918e0e88846f9c34a19c40851bf0d9d10084febb6bf279e77",  # V218 Pack B
 ))
 TAG_BUFF_CLIENTS = frozenset((
     "40657c19955dc2f594fc2221ef91044170d86406ba6fd193cdb1839877f28cb0",
@@ -143,6 +145,24 @@ def party_udp_relay_port_count(config):
     value = config.get("party_udp_relay_port_count", 64)
     if type(value) is not int or not 64 <= value <= 1024:
         raise ValueError("party_udp_relay_port_count must be an integer from 64 to 1024")
+    return value
+
+
+def diagnostic_udp_echo_port(config, catalog, bootstrap_port, relay_count):
+    value = config.get("diag_udp_echo_port", 0)
+    if type(value) is not int or (value != 0 and not 1024 <= value <= 65535):
+        raise ValueError("diag_udp_echo_port must be 0 or an integer from 1024 to 65535")
+    if value == 0:
+        return 0
+    # GM is external to this profile; reserve an explicitly declared GM port
+    # without installing or starting that independent service.
+    gm_port = config.get("gm_port", 0)
+    if type(gm_port) is not int or not 0 <= gm_port <= 65535:
+        raise ValueError("gm_port reservation must be an integer from 0 to 65535")
+    reserved = {7001, 17002, 18111, 3306, bootstrap_port, gm_port}
+    reserved.update(catalog["ports"])
+    if value in reserved or 30000 <= value < 30000 + relay_count:
+        raise ValueError("diag_udp_echo_port overlaps a reserved listener or relay range")
     return value
 
 
@@ -595,6 +615,15 @@ def generate(c, catalog):
         raise ValueError("town_display_only must be off or on")
     game_token = management_token(c)
     bind_host, advertised_host, bootstrap_port = player_endpoints(c, catalog)
+    diag_port = diagnostic_udp_echo_port(c, catalog, bootstrap_port, relay_count)
+    debug_pprof_enabled = c.get("debug_pprof_enabled", False)
+    if type(debug_pprof_enabled) is not bool:
+        raise ValueError("debug_pprof_enabled must be a boolean")
+    mysql_open = c.get("mysql_max_open_conns", 64)
+    mysql_idle = c.get("mysql_max_idle_conns", mysql_open)
+    if (type(mysql_open) is not int or mysql_open <= 0 or type(mysql_idle) is not int
+            or mysql_idle < 0 or mysql_idle > mysql_open):
+        raise ValueError("MySQL pool limits require open > 0 and 0 <= idle <= open")
     server = RUNTIME / "server"
     for directory in (server / "logs", server / "configs/dnf", server / "configs/servergroup"):
         directory.mkdir(parents=True, exist_ok=True)
@@ -636,12 +665,14 @@ store_kind = "memory"
 '''
     for section in ("idempotency", "registry", "bus", "cache", "lock", "presence"):
         config += f'[{section}]\nkind = "memory"\n'
+    if debug_pprof_enabled:
+        config += '[debug]\npprof_enabled = true\n'
     write(server / "configs/dnfbridge.toml", config)
     write(server / "configs/dnf/logic.toml", f'''[repository]
 enabled = true
 mysql_dsn = {q(dsn)}
-mysql_max_open_conns = 32
-mysql_max_idle_conns = 32
+mysql_max_open_conns = {mysql_open}
+mysql_max_idle_conns = {mysql_idle}
 mysql_conn_max_lifetime_seconds = 300
 shard_id = "9999"
 table_prefix = "dnf"
@@ -685,6 +716,8 @@ create_databases = false
     }
     if game_token:
         env["DNFBRIDGE_PLAYER_ADMIN_SECRET"] = game_token
+    if diag_port:
+        env["DNFBRIDGE_DIAG_UDP_ECHO_PORT"] = str(diag_port)
     if buff_swap_reapply is not None:
         env["DNFBRIDGE_BUFF_SWAP_REAPPLY"] = buff_swap_reapply
     if owner_range is not None:
@@ -726,7 +759,8 @@ create_databases = false
                        "networks": {"private": {"ipv4_address": c["server_ip"]}},
                        "ports": [f"127.0.0.1:{p}:{p}/tcp" for p in (7001, 17002, 18111)] +
                                 [f"{bind_host}:{p}:{p}/tcp" for p in catalog["ports"]] +
-                                [f"{bind_host}:30000-{29999 + relay_count}:30000-{29999 + relay_count}/udp"],
+                                [f"{bind_host}:30000-{29999 + relay_count}:30000-{29999 + relay_count}/udp"] +
+                                ([f"{bind_host}:{diag_port}:{diag_port}/udp"] if diag_port else []),
                        "healthcheck": {"test": ["CMD", "wget", "-Y", "off", "-q", "-O", "/dev/null", f"http://{c['server_ip']}:17002/api/status"],
                                        "start_period": "180s", "interval": "10s", "timeout": "5s", "retries": 12}},
         },
@@ -739,6 +773,9 @@ create_databases = false
         spec["services"]["db"]["command"].append("--innodb-buffer-pool-size=" + str(c["database_buffer_pool_size"]))
     for service in spec["services"].values():
         service["restart"] = c.get("restart", "no")
+    admin_ports = [p for p in spec["services"]["server"]["ports"] if p.endswith(":18111/tcp")]
+    if admin_ports != ["127.0.0.1:18111:18111/tcp"]:
+        raise ValueError("admin HTTP must be published only on 127.0.0.1")
     write(RUNTIME / "compose.json", json.dumps(spec, indent=2) + "\n")
 
 

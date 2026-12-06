@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"longheng.io/server/internal/modules/dnf/creaturestate"
 	"longheng.io/server/internal/modules/dnf/experiencebuff"
 	dnfhonor "longheng.io/server/internal/modules/dnf/honor"
 	"longheng.io/server/internal/modules/dnf/jobmap"
@@ -65,6 +66,7 @@ type FinishItemGrantRequest struct {
 // deep copy of the current 0x77 inventory row after the grant was applied.
 type FinishCommittedItem struct {
 	SlotKey     string `json:"slot_key"`
+	ListType    byte   `json:"list_type,omitempty"`
 	SlotIndex   uint16 `json:"slot_index"`
 	ItemID      int64  `json:"item_id"`
 	Delta       int64  `json:"delta"`
@@ -529,12 +531,13 @@ func (o *Owner) ApplyFinishSettlement(
 			input.AllocateItem,
 			completionKey,
 			input.Progression,
+			now,
 		)
 		if err != nil {
 			return err
 		}
 		requiredItems := finishRequiredItemRules(catalog, costDefinition, eligibility)
-		consumedItems, err := consumeFinishRequiredItems(&inventory, &accountInventory, requiredItems)
+		consumedItems, err := consumeFinishRequiredItemsAt(&inventory, &accountInventory, requiredItems, now)
 		if err != nil {
 			return err
 		}
@@ -706,6 +709,22 @@ func (o *Owner) ApplyFinishSettlement(
 		if err := dnfrepo.SaveInventoryFields(ctx, tx.Inventory, inventory, dnfrepo.InventoryFieldSlots); err != nil {
 			return err
 		}
+		for _, item := range items {
+			if item.ListType == dnfrepo.PetInventoryListType {
+				if _, err := creaturestate.ReconcileInventory(ctx, input.CharacterID, tx.Inventory, tx.Equipment, tx.Pet); err != nil {
+					return err
+				}
+				updatedInventory, found, err := tx.Inventory.Load(ctx, input.CharacterID)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return creaturestate.ErrInventoryNotFound
+				}
+				inventory = updatedInventory
+				break
+			}
+		}
 		if finishConsumedAccountSharedItems(consumedItems) {
 			if err := tx.AccountInventory.Save(ctx, accountInventory); err != nil {
 				return err
@@ -838,6 +857,7 @@ func settleFinishTerminalChildren(
 	allocator FinishItemAllocator,
 	parentCompletionKey string,
 	tables *progression.Tables,
+	now time.Time,
 ) ([]FinishTerminalChildSettlement, []FinishCommittedItem, []FinishConsumedItem, []FinishCommittedCurrency, error) {
 	if len(children) == 0 {
 		return nil, nil, nil, nil, nil
@@ -858,10 +878,11 @@ func settleFinishTerminalChildren(
 				child.questID,
 			)
 		}
-		childConsumed, err := consumeFinishRequiredItems(
+		childConsumed, err := consumeFinishRequiredItemsAt(
 			inventory,
 			accountInventory,
 			finishRequiredItemRules(catalog, child.definition, eligibility),
+			now,
 		)
 		if err != nil {
 			return nil, nil, nil, nil, err
@@ -920,7 +941,7 @@ func coalesceFinishGrantedItems(items []FinishCommittedItem) ([]FinishCommittedI
 			previous := out[index]
 			// Only stackable additions can share a slot. The ACK quantity must
 			// contain every grant; the raw entry comes from the final addition.
-			if previous.ItemID != item.ItemID || previous.SlotIndex != item.SlotIndex ||
+			if previous.ItemID != item.ItemID || previous.SlotIndex != item.SlotIndex || previous.ListType != item.ListType ||
 				previous.Delta != int64(previous.CountOrSeed) || item.Delta != int64(item.CountOrSeed) ||
 				previous.Delta > math.MaxUint32-item.Delta {
 				return nil, fmt.Errorf("%w: incompatible reward grants in slot %s", ErrQuestRewardMalformed, item.SlotKey)
@@ -1349,6 +1370,15 @@ func consumeFinishRequiredItems(
 	account *dnfrepo.AccountInventoryRecord,
 	rules []RewardItemRule,
 ) ([]FinishConsumedItem, error) {
+	return consumeFinishRequiredItemsAt(record, account, rules, time.Time{})
+}
+
+func consumeFinishRequiredItemsAt(
+	record *dnfrepo.InventoryRecord,
+	account *dnfrepo.AccountInventoryRecord,
+	rules []RewardItemRule,
+	now time.Time,
+) ([]FinishConsumedItem, error) {
 	if len(rules) == 0 {
 		return nil, nil
 	}
@@ -1408,7 +1438,7 @@ func consumeFinishRequiredItems(
 	for itemID, count := range required {
 		held := int64(0)
 		for _, candidate := range candidatesByItem[itemID] {
-			held += finishRequiredItemAvailableCount(candidate.stack, candidate.accountShared)
+			held += finishRequiredItemAvailableCountAt(candidate.stack, candidate.accountShared, now)
 			if held >= count {
 				break
 			}
@@ -1438,7 +1468,7 @@ func consumeFinishRequiredItems(
 			if !exists || stack.ItemID != itemID {
 				return nil, ErrFinishRequiredItemsMissing
 			}
-			available := finishRequiredItemAvailableCount(stack, candidate.accountShared)
+			available := finishRequiredItemAvailableCountAt(stack, candidate.accountShared, now)
 			if available <= 0 {
 				continue
 			}
@@ -1504,7 +1534,18 @@ func finishStackAvailableCount(stack dnfrepo.ItemStack) int64 {
 	return 1
 }
 
+func finishStackExpiredAt(stack dnfrepo.ItemStack, now time.Time) bool {
+	return !now.IsZero() && !stack.ExpireAt.IsZero() && !now.Before(stack.ExpireAt.UTC())
+}
+
 func finishRequiredItemAvailableCount(stack dnfrepo.ItemStack, accountShared bool) int64 {
+	return finishRequiredItemAvailableCountAt(stack, accountShared, time.Time{})
+}
+
+func finishRequiredItemAvailableCountAt(stack dnfrepo.ItemStack, accountShared bool, now time.Time) int64 {
+	if finishStackExpiredAt(stack, now) {
+		return 0
+	}
 	if accountShared && stack.Count <= 0 {
 		return 0
 	}

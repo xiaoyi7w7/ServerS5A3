@@ -49,15 +49,21 @@ import (
 
 // Service 是 DNF 最新客户端 bridge 的生命周期组件。
 type Service struct {
-	secretShops           currentSecretShopCatalogState
-	battlePassCatalogMu   sync.Mutex
-	battlePassCatalog     *battlepass.Catalog
-	battlePassFingerprint string
-	guildPlacementCatalog *guildPlacementCatalog // guarded by guildDungeonCatalogMu
+	// Initialized under mu; tokens cover only background presence DB reads.
+	guildPresenceRefreshSem chan struct{}
+	secretShops             currentSecretShopCatalogState
+	battlePassCatalogMu     sync.Mutex
+	battlePassCatalog       *battlepass.Catalog
+	battlePassFingerprint   string
+	guildPlacementCatalog   *guildPlacementCatalog // guarded by guildDungeonCatalogMu
 	// Protected by mu; released only after session cleanup and event-loop stop.
 	accountEditAdmissions        map[*gameSession]map[string]bool
 	characterEditAdmissions      map[*gameSession]map[uint16]string
 	guildCreateMu                sync.Mutex
+	clientGuildRosterCache       clientGuildRosterCache
+	guildMutationGate            mutationStabilityGate
+	characterDeleteGate          mutationStabilityGate
+	characterRenameGate          mutationStabilityGate
 	activityRankService          *activityrank.Service
 	playerStatsQueries           gamePlayerStatsQueries
 	partyNativeAdmission         partyNativeConnectionAdmission
@@ -128,14 +134,17 @@ type Service struct {
 	pvpDailyCatalog             *dnfpvp.Catalog         // protected by initialEquipmentMu
 	pvpTotalCatalog             *dnfpvp.Catalog         // protected by initialEquipmentMu
 	pvpFatigueRules             *currentPVPFatigueRules // protected by initialEquipmentMu
+	visualConfig                townVisibilityFile
 	tradeMu                     sync.Mutex
 	itemTrades                  map[uint16]*onlineItemTrade
 	expertJobStoreMu            sync.Mutex
 	expertJobStoreOpMu          sync.Mutex
+	expertJobStoreNextID        uint64
 	expertJobStores             map[uint16]*currentExpertJobStore
 	expertJobVisitors           map[*gameSession]uint16
 	raidMu                      sync.Mutex
 	raids                       map[uint32]*runtimeRaidState
+	raidKeyByMember             map[uint16]uint32 // protected by raidMu
 	currentRaidDisconnects      map[uint16]currentRaidDisconnectSeat
 	currentRaidRefreshRevision  uint64 // raidMu; orders snapshots before per-owner enqueue
 	// Protected by raidMu; bounds queued deadline cleanup to one worker per runtime.
@@ -212,6 +221,7 @@ type Service struct {
 	// dungeonRuleSource lets focused tests provide the exact approved PVF texts
 	// they exercise. Production leaves it nil and uses initialEquipmentArchive.
 	dungeonRuleSource         initialEquipmentTextSource
+	raidAdmissionRuleCache    raidAdmissionRuleCache
 	weeklyCatalogMu           sync.Mutex
 	weeklyCatalog             *onlineevent.WeeklyCatalog
 	ordinaryCatalogMu         sync.Mutex
